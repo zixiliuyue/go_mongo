@@ -1,0 +1,17 @@
+# 构建产物
+/bin/
+*.exe
+
+# 覆盖率报告
+coverage.out
+coverage.html
+*.out
+
+# 运行时数据目录
+/data/
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+*.swp
+.DS_Store

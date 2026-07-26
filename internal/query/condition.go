@@ -1,0 +1,197 @@
+// Package query 的条件节点与操作符实现。
+//
+// 条件树由两类节点组成：
+//   - 组合节点：andCond / logicalCond / notCond，负责组织子条件的逻辑关系；
+//   - 字段节点：fieldCond / existsCond，负责在具体字段上应用操作符。
+//
+// 操作符（valueOp）只关注“单个值”是否满足条件，
+// 由 fieldCond 负责从文档中解析字段（含数组展开）并逐值调用操作符。
+package query
+
+import "regexp"
+
+// ---------------- 组合条件节点 ----------------
+
+// andCond 表示多个子条件的逻辑与，全部满足才匹配。空子条件视为匹配所有。
+type andCond struct {
+	conds []condition
+}
+
+func (c *andCond) match(doc any) bool {
+	for _, cond := range c.conds {
+		if !cond.match(doc) {
+			return false // 提前返回：任一子条件不满足即失败
+		}
+	}
+	return true
+}
+
+// logicalCond 表示 $and / $or / $nor 三种逻辑操作符。
+type logicalCond struct {
+	op   string
+	subs []condition
+}
+
+func (c *logicalCond) match(doc any) bool {
+	switch c.op {
+	case "$and":
+		for _, s := range c.subs {
+			if !s.match(doc) {
+				return false
+			}
+		}
+		return true
+	case "$or":
+		for _, s := range c.subs {
+			if s.match(doc) {
+				return true
+			}
+		}
+		return false
+	case "$nor":
+		// $nor：所有子条件都不满足才匹配。
+		for _, s := range c.subs {
+			if s.match(doc) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// notCond 对子条件取反。
+type notCond struct {
+	sub condition
+}
+
+func (c *notCond) match(doc any) bool {
+	return !c.sub.match(doc)
+}
+
+// ---------------- 字段条件节点 ----------------
+
+// fieldCond 在指定字段上应用一个值操作符。
+// 会解析字段路径（可能因数组展开出多个候选值），任一候选值满足即匹配。
+type fieldCond struct {
+	field string
+	op    valueOp
+}
+
+func (c *fieldCond) match(doc any) bool {
+	values, found := resolveField(doc, c.field)
+	if !found {
+		// 字段不存在时，交由操作符决定（如 $ne / $nin 对缺失字段应视为匹配）。
+		return c.op.matchMissing()
+	}
+	for _, v := range values {
+		// 直接匹配该值。
+		if c.op.match(v) {
+			return true
+		}
+		// MongoDB 语义：对数组字段，值本身或任一元素满足即匹配。
+		if arr, ok := toSlice(v); ok {
+			for _, elem := range arr {
+				if c.op.match(elem) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// existsCond 实现 $exists，判断字段是否存在。
+type existsCond struct {
+	field string
+	want  bool
+}
+
+func (c *existsCond) match(doc any) bool {
+	_, found := resolveField(doc, c.field)
+	return found == c.want
+}
+
+// ---------------- 值操作符 ----------------
+
+// valueOp 表示作用于单个值的操作符。
+//   - match:        字段存在时，判断值是否满足；
+//   - matchMissing: 字段缺失时的默认行为。
+type valueOp interface {
+	match(v any) bool
+	matchMissing() bool
+}
+
+// eqOp 实现 $eq 与隐式相等。
+type eqOp struct{ expected any }
+
+func (o *eqOp) match(v any) bool { return equalValue(v, o.expected) }
+func (o *eqOp) matchMissing() bool {
+	// 仅当期望值本身为 nil 时，缺失字段才视为相等。
+	return o.expected == nil
+}
+
+// neOp 实现 $ne。
+type neOp struct{ expected any }
+
+func (o *neOp) match(v any) bool   { return !equalValue(v, o.expected) }
+func (o *neOp) matchMissing() bool { return o.expected != nil } // 字段缺失时，只要期望值非 nil 即“不等”
+
+// cmpOp 实现 $gt/$gte/$lt/$lte。want 列出可接受的 compare 结果集合。
+type cmpOp struct {
+	expected any
+	want     []int
+}
+
+func (o *cmpOp) match(v any) bool {
+	// 仅当类型可比较（同类）时才有意义；compare 已处理跨类型顺序。
+	// MongoDB 中比较操作符只匹配与期望值“同类型”的值。
+	if typeOrder(v) != typeOrder(o.expected) {
+		return false
+	}
+	result := compare(v, o.expected)
+	for _, w := range o.want {
+		if result == w {
+			return true
+		}
+	}
+	return false
+}
+func (o *cmpOp) matchMissing() bool { return false }
+
+// inOp 实现 $in / $nin。negate 为 true 时是 $nin。
+type inOp struct {
+	values []any
+	negate bool
+}
+
+func (o *inOp) match(v any) bool {
+	found := false
+	for _, cand := range o.values {
+		if equalValue(v, cand) {
+			found = true
+			break
+		}
+	}
+	if o.negate {
+		return !found
+	}
+	return found
+}
+func (o *inOp) matchMissing() bool {
+	// $nin 对缺失字段视为匹配；$in 则不匹配。
+	return o.negate
+}
+
+// regexOp 实现 $regex，仅对字符串值生效。
+type regexOp struct{ re *regexp.Regexp }
+
+func (o *regexOp) match(v any) bool {
+	s, ok := v.(string)
+	if !ok {
+		return false
+	}
+	return o.re.MatchString(s)
+}
+func (o *regexOp) matchMissing() bool { return false }

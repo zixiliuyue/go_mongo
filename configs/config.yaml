@@ -1,0 +1,19 @@
+# godb 默认配置文件
+# 所有配置项均可通过环境变量覆盖（前缀 GODB_），便于容器化部署。
+
+# 网络服务配置
+server:
+  host: 127.0.0.1        # 监听地址；生产环境可设为 0.0.0.0
+  port: 27017            # 监听端口，与 MongoDB 默认端口一致
+  max_connections: 1000  # 最大并发连接数，超过后拒绝新连接以保护服务
+
+# 存储引擎配置
+storage:
+  data_dir: ./data       # 数据文件目录
+  max_datafile_mb: 128   # 单个数据文件上限（MB），超过后滚动新文件
+  sync_on_write: false   # 每次写入是否强制刷盘（true 更安全但更慢）
+
+# 日志配置
+log:
+  level: info            # 日志级别：debug/info/warn/error
+  format: text           # 日志格式：text 或 json
