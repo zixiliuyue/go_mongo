@@ -6,15 +6,18 @@
 package server
 
 import (
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"sync"
 
+	"go.mongodb.org/mongo-driver/bson"
+
+	"github.com/gomongo/godb/internal/auth"
 	"github.com/gomongo/godb/internal/engine"
 	"github.com/gomongo/godb/internal/logger"
 	"github.com/gomongo/godb/internal/wire"
-	"go.mongodb.org/mongo-driver/bson"
 )
 
 // Server 表示线路协议服务器实例。
@@ -26,6 +29,14 @@ type Server struct {
 	maxConns  int           // 最大并发连接数
 	semaphore chan struct{} // 连接信号量，控制并发
 
+	tlsConfig *tls.Config // TLS 配置，nil 表示不启用
+
+	cursors *cursorManager // 服务端游标管理器，支持 find/getMore 分页
+
+	users    *userStore           // 用户与 SCRAM 凭据存储
+	sessions *auth.SessionManager // 认证会话/令牌管理
+	authConv *authConvManager     // 进行中的 SCRAM 会话状态机管理
+
 	wg     sync.WaitGroup // 等待所有连接处理完成
 	mu     sync.Mutex     // 保护 closed 标志
 	closed bool           // 服务器是否已关闭
@@ -36,6 +47,7 @@ type Options struct {
 	Engine         *engine.Engine
 	Logger         *logger.Logger
 	MaxConnections int
+	TLSConfig      *tls.Config // TLS 配置，nil 表示纯文本连接
 }
 
 // New 创建服务器实例。maxConnections<=0 时使用默认值 1000。
@@ -49,17 +61,28 @@ func New(opts Options) *Server {
 		log:       opts.Logger,
 		maxConns:  maxConns,
 		semaphore: make(chan struct{}, maxConns),
+		tlsConfig: opts.TLSConfig,
+		cursors:   newCursorManager(),
+		users:     newUserStore(opts.Engine),
+		sessions:  auth.NewSessionManager(auth.DefaultSessionTTL),
+		authConv:  newAuthConvManager(),
 	}
 }
 
 // Serve 在给定监听地址上启动服务，阻塞直至 Close 被调用或发生致命错误。
+// 若配置了 TLSConfig，则以 TLS 加密方式监听，保证传输数据全程加密。
 func (s *Server) Serve(addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
+	// 启用 TLS 时，用 tls.NewListener 包装底层 TCP 监听器。
+	if s.tlsConfig != nil {
+		ln = tls.NewListener(ln, s.tlsConfig)
+		s.log.Info("已启用 TLS 加密传输")
+	}
 	s.listener = ln
-	s.log.Info("服务器已启动", "addr", addr)
+	s.log.Info("服务器已启动", "addr", addr, "tls", s.tlsConfig != nil)
 
 	for {
 		conn, err := ln.Accept()
@@ -120,37 +143,49 @@ func (s *Server) handleConn(conn net.Conn) {
 }
 
 // handleMessage 根据 opcode 解析请求、分发命令并写回响应。
+// 错误日志中携带对端地址，便于排查问题。
 func (s *Server) handleMessage(conn net.Conn, msg *wire.Message) error {
 	switch msg.Header.OpCode {
 	case wire.OpMsg:
 		cmd, err := wire.DecodeOpMsg(msg.Body)
 		if err != nil {
+			s.log.Error("OP_MSG 解码失败", "err", err, "remote", conn.RemoteAddr())
 			return err
 		}
 		resp := s.dispatch(cmd)
 		out, err := wire.EncodeOpMsg(msg.Header.RequestID, resp)
 		if err != nil {
+			s.log.Error("OP_MSG 编码失败", "err", err)
 			return err
 		}
 		_, err = conn.Write(out)
+		if err != nil {
+			s.log.Debug("写入响应失败", "err", err, "remote", conn.RemoteAddr())
+		}
 		return err
 
 	case wire.OpQuery:
 		// 旧版握手路径：解析 OP_QUERY 命令并以 OP_REPLY 回应。
 		req, err := wire.DecodeOpQuery(msg.Body)
 		if err != nil {
+			s.log.Error("OP_QUERY 解码失败", "err", err, "remote", conn.RemoteAddr())
 			return err
 		}
 		resp := s.dispatch(req.Query)
 		out, err := wire.EncodeOpReply(msg.Header.RequestID, resp)
 		if err != nil {
+			s.log.Error("OP_REPLY 编码失败", "err", err)
 			return err
 		}
 		_, err = conn.Write(out)
+		if err != nil {
+			s.log.Debug("写入 OP_REPLY 失败", "err", err, "remote", conn.RemoteAddr())
+		}
 		return err
 
 	default:
 		// 未知 opcode：忽略并保持连接，避免误断连。
+		s.log.Debug("收到未知 opcode", "opcode", msg.Header.OpCode, "remote", conn.RemoteAddr())
 		return nil
 	}
 }

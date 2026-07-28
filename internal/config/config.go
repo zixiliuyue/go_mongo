@@ -29,6 +29,10 @@ type ServerConfig struct {
 	Host           string `yaml:"host"`            // 监听地址
 	Port           int    `yaml:"port"`            // 监听端口
 	MaxConnections int    `yaml:"max_connections"` // 最大并发连接数
+	TLSEnable      bool   `yaml:"tls_enable"`      // 是否启用 TLS 加密传输
+	TLSCertFile    string `yaml:"tls_cert_file"`   // TLS 证书文件路径（PEM 格式）
+	TLSKeyFile     string `yaml:"tls_key_file"`    // TLS 私钥文件路径（PEM 格式）
+	MonitorAddr    string `yaml:"monitor_addr"`    // HTTP 监控端点监听地址（如 ":8080"），为空则不启用
 }
 
 // StorageConfig 描述磁盘存储引擎的参数。
@@ -109,6 +113,18 @@ func applyEnv(cfg *Config) {
 			cfg.Server.Port = port
 		}
 	}
+	if v := os.Getenv("GODB_SERVER_TLS_ENABLE"); v != "" {
+		cfg.Server.TLSEnable = strings.EqualFold(v, "true")
+	}
+	if v := os.Getenv("GODB_SERVER_TLS_CERT_FILE"); v != "" {
+		cfg.Server.TLSCertFile = v
+	}
+	if v := os.Getenv("GODB_SERVER_TLS_KEY_FILE"); v != "" {
+		cfg.Server.TLSKeyFile = v
+	}
+	if v := os.Getenv("GODB_SERVER_MONITOR_ADDR"); v != "" {
+		cfg.Server.MonitorAddr = v
+	}
 	if v := os.Getenv("GODB_STORAGE_DATA_DIR"); v != "" {
 		cfg.Storage.DataDir = v
 	}
@@ -136,6 +152,12 @@ func (c *Config) validate() error {
 	}
 	if c.Storage.MaxDatafileMB <= 0 {
 		return fmt.Errorf("单文件大小上限必须为正数: %d", c.Storage.MaxDatafileMB)
+	}
+	// TLS 校验：启用 TLS 时，证书和密钥文件路径必须同时非空。
+	if c.Server.TLSEnable {
+		if c.Server.TLSCertFile == "" || c.Server.TLSKeyFile == "" {
+			return fmt.Errorf("启用 TLS 时，cert_file 和 key_file 均不能为空")
+		}
 	}
 	return nil
 }

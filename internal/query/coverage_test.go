@@ -112,3 +112,34 @@ func TestFloatIntCompare(t *testing.T) {
 		t.Error("期望 int64 与 float64 混合比较命中")
 	}
 }
+
+// TestCmpInt 覆盖 cmpInt 的 a>b 分支。
+func TestCmpInt(t *testing.T) {
+	if got := cmpInt(5, 3); got != 1 {
+		t.Errorf("cmpInt(5,3) = %d, 期望 1", got)
+	}
+	if got := cmpInt(3, 3); got != 0 {
+		t.Errorf("cmpInt(3,3) = %d, 期望 0", got)
+	}
+}
+
+// TestCmpBool 覆盖 cmpBool 的相等与大于分支。
+func TestCmpBool(t *testing.T) {
+	if got := cmpBool(true, true); got != 0 {
+		t.Errorf("cmpBool(true,true) = %d, 期望 0", got)
+	}
+	if got := cmpBool(false, false); got != 0 {
+		t.Errorf("cmpBool(false,false) = %d, 期望 0", got)
+	}
+	if got := cmpBool(true, false); got != 1 {
+		t.Errorf("cmpBool(true,false) = %d, 期望 1", got)
+	}
+}
+
+// TestBuildRegexOpWithPrimitiveRegex 覆盖 buildRegexOp 的 primitive.Regex 分支。
+func TestBuildRegexOpWithPrimitiveRegex(t *testing.T) {
+	doc := map[string]any{"name": "alice"}
+	if !compileMatch(t, map[string]any{"name": map[string]any{"$regex": primitive.Regex{Pattern: "^ali"}}}, doc) {
+		t.Error("期望 primitive.Regex $regex 命中")
+	}
+}

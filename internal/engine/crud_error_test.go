@@ -90,3 +90,41 @@ func TestUpdateNoMatch(t *testing.T) {
 		t.Errorf("期望无匹配返回 0: n=%d err=%v", n, err)
 	}
 }
+
+// TestCountWithFilter 验证 Count 在带过滤条件时只统计匹配文档。
+func TestCountWithFilter(t *testing.T) {
+	c := newTestCollection(t)
+	c.InsertMany([]bson.M{{"g": "a"}, {"g": "a"}, {"g": "b"}})
+	n, err := c.Count(bson.M{"g": "a"})
+	if err != nil {
+		t.Fatalf("Count 失败: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("期望 g=a 命中 2 条, 实际 %d", n)
+	}
+}
+
+// TestToNumber 覆盖 toNumber 的 int32/int64 类型分支。
+func TestToNumber(t *testing.T) {
+	c := newTestCollection(t)
+
+	// int32 增量：字段不存在时以 delta 初始化。
+	c.InsertOne(bson.M{"_id": "n32", "v": 1})
+	if _, err := c.UpdateOne(bson.M{"_id": "n32"}, bson.M{"$inc": bson.M{"c": int32(5)}}); err != nil {
+		t.Fatalf("int32 $inc 失败: %v", err)
+	}
+	doc, _ := c.FindOne(bson.M{"_id": "n32"})
+	if doc["c"] != 5.0 {
+		t.Errorf("期望 int32 增量后 c=5, 实际 %v", doc["c"])
+	}
+
+	// int64 增量。
+	c.InsertOne(bson.M{"_id": "n64", "v": 1})
+	if _, err := c.UpdateOne(bson.M{"_id": "n64"}, bson.M{"$inc": bson.M{"c": int64(7)}}); err != nil {
+		t.Fatalf("int64 $inc 失败: %v", err)
+	}
+	doc, _ = c.FindOne(bson.M{"_id": "n64"})
+	if doc["c"] != 7.0 {
+		t.Errorf("期望 int64 增量后 c=7, 实际 %v", doc["c"])
+	}
+}

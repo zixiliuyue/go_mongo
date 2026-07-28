@@ -1,15 +1,18 @@
 // Package engine 的查询、更新与删除操作实现。
 //
 // 本文件在集合层实现 Find / UpdateOne / UpdateMany / DeleteOne / DeleteMany，
-// 并实现 MongoDB 常用的更新操作符（$set / $unset / $inc）。
+// 并实现 MongoDB 常用的更新操作符（$set / $unset / $inc / $push / $pull / $addToSet）。
 package engine
 
 import (
+	"sort"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 
 	"github.com/gomongo/godb/internal/errs"
 	"github.com/gomongo/godb/internal/metrics"
-	"go.mongodb.org/mongo-driver/bson"
+	"github.com/gomongo/godb/internal/query"
 )
 
 // Find 返回所有满足过滤条件的文档。limit<=0 表示不限制数量。
@@ -23,7 +26,7 @@ func (c *Collection) Find(filter bson.M, limit int) ([]bson.M, error) {
 		c.engine.metrics.IncError()
 		return nil, err
 	}
-	docs, _, err := c.scanMatching(matcher, limit)
+	docs, _, err := c.scanMatchingFilter(filter, matcher, limit)
 	if err != nil {
 		c.engine.metrics.IncError()
 		return nil, err
@@ -41,6 +44,178 @@ func (c *Collection) FindOne(filter bson.M) (bson.M, error) {
 		return nil, nil
 	}
 	return docs[0], nil
+}
+
+// SortField 表示单个排序字段及其方向。
+type SortField struct {
+	Field string // 排序字段名（支持点号嵌套路径）
+	Order int    // 排序方向：1 表示升序，-1 表示降序
+}
+
+// FindWithSort 返回满足过滤条件的文档，并按指定字段排序。
+//
+// 参数说明：
+//   - filter: 查询过滤条件（bson.M），空文档表示匹配所有文档
+//   - sortFields: 排序规则列表，按顺序作为多级排序键；
+//     每个字段的 Order 为 1（升序）或 -1（降序）
+//   - limit: 返回文档数量上限，<=0 表示不限制
+//
+// 返回值：
+//   - []bson.M: 排序后的文档列表
+//   - error: 过滤条件非法或存储扫描出错时返回
+//
+// 设计思路：
+//   - 先扫描并匹配全部文档（不截断），再进行稳定排序，最后按 limit 截断，
+//     以保证 “排序 + 限制” 的语义正确（先排序后取前 N 条）；
+//   - 使用 sort.SliceStable 保证相等元素的相对顺序稳定；
+//   - 排序时逐个比较排序字段，复用 query.CompareValues 的 BSON 类型排序规则。
+func (c *Collection) FindWithSort(filter bson.M, sortFields []SortField, limit int) ([]bson.M, error) {
+	start := time.Now()
+	defer func() { c.engine.metrics.Observe(time.Since(start)) }()
+	c.engine.metrics.IncOp(metrics.OpFind)
+
+	// 校验排序方向合法性。
+	for _, sf := range sortFields {
+		if sf.Order != 1 && sf.Order != -1 {
+			c.engine.metrics.IncError()
+			return nil, errs.Newf(errs.CodeBadValue, "非法的排序方向 %d，仅支持 1（升序）或 -1（降序）", sf.Order)
+		}
+	}
+
+	matcher, err := compileFilter(filter)
+	if err != nil {
+		c.engine.metrics.IncError()
+		return nil, err
+	}
+	// 排序场景下必须先取全量结果（limit=0），排序后再截断。
+	docs, _, err := c.scanMatching(matcher, 0)
+	if err != nil {
+		c.engine.metrics.IncError()
+		return nil, err
+	}
+
+	// 执行多级稳定排序。
+	sortDocuments(docs, sortFields)
+
+	// 排序后按 limit 截断。
+	if limit > 0 && len(docs) > limit {
+		docs = docs[:limit]
+	}
+	return docs, nil
+}
+
+// sortDocuments 对文档切片按 sortFields 定义的多级排序键进行稳定排序（就地修改）。
+//
+// 排序逻辑：
+//   - 依次比较每个排序字段，遇到不相等即根据方向返回结果；
+//   - 全部排序字段都相等时，保持原有相对顺序（稳定排序）；
+//   - 缺失字段视为 nil，nil 在 BSON 排序中序号最小（排在最前）。
+func sortDocuments(docs []bson.M, sortFields []SortField) {
+	if len(sortFields) == 0 {
+		return
+	}
+	sort.SliceStable(docs, func(i, j int) bool {
+		for _, sf := range sortFields {
+			// 取两个文档在该排序字段上的值（缺失时为 nil）。
+			vi := docs[i][sf.Field]
+			vj := docs[j][sf.Field]
+			cmp := query.CompareValues(vi, vj)
+			if cmp == 0 {
+				continue // 当前字段相等，比较下一个排序字段
+			}
+			// 升序时 cmp<0 表示 i 应排在 j 前；降序时反之。
+			if sf.Order == 1 {
+				return cmp < 0
+			}
+			return cmp > 0
+		}
+		// 所有排序字段均相等：维持原顺序。
+		return false
+	})
+}
+
+// FindOptions 承载 find 查询的完整可选参数，统一 filter/sort/skip/limit/projection。
+//
+// 各字段语义：
+//   - Filter:     过滤条件（bson.M），nil 或空文档表示匹配全部；
+//   - Sort:       多级排序键，nil 表示不排序（按存储扫描顺序）；
+//   - Skip:       跳过前 N 条结果（在排序之后、limit 之前应用），<=0 表示不跳过；
+//   - Limit:      返回文档数量上限，<=0 表示不限制；
+//   - Projection: 字段投影规格，nil 或空表示返回完整文档。
+type FindOptions struct {
+	Filter     bson.M
+	Sort       []SortField
+	Skip       int
+	Limit      int
+	Projection bson.M
+}
+
+// FindWith 是统一的查询入口，支持过滤 + 排序 + 跳过 + 限制 + 投影的组合。
+//
+// 执行顺序遵循 MongoDB 语义：先匹配过滤条件，再排序，随后应用 skip/limit 分页，
+// 最后对返回文档做字段投影。当同时指定 skip/limit 与 sort 时，必须先取全量结果
+// 排序后再分页，故内部扫描不提前截断。
+func (c *Collection) FindWith(opts FindOptions) ([]bson.M, error) {
+	start := time.Now()
+	defer func() { c.engine.metrics.Observe(time.Since(start)) }()
+	c.engine.metrics.IncOp(metrics.OpFind)
+
+	// 校验排序方向合法性。
+	for _, sf := range opts.Sort {
+		if sf.Order != 1 && sf.Order != -1 {
+			c.engine.metrics.IncError()
+			return nil, errs.Newf(errs.CodeBadValue, "非法的排序方向 %d，仅支持 1（升序）或 -1（降序）", sf.Order)
+		}
+	}
+
+	proj, err := compileProjection(opts.Projection)
+	if err != nil {
+		c.engine.metrics.IncError()
+		return nil, err
+	}
+
+	matcher, err := compileFilter(opts.Filter)
+	if err != nil {
+		c.engine.metrics.IncError()
+		return nil, err
+	}
+
+	// 有排序或分页（skip>0）时必须先取全量，之后再排序、分页。
+	scanLimit := opts.Limit
+	if len(opts.Sort) > 0 || opts.Skip > 0 {
+		scanLimit = 0
+	}
+	docs, _, err := c.scanMatchingFilter(opts.Filter, matcher, scanLimit)
+	if err != nil {
+		c.engine.metrics.IncError()
+		return nil, err
+	}
+
+	sortDocuments(docs, opts.Sort)
+	docs = applySkipLimit(docs, opts.Skip, opts.Limit)
+
+	// 投影：逐个文档裁剪字段。
+	if proj != nil {
+		for i, d := range docs {
+			docs[i] = proj.apply(d)
+		}
+	}
+	return docs, nil
+}
+
+// applySkipLimit 对文档切片先跳过 skip 条、再截取 limit 条。
+// skip 超过结果集大小时返回空切片；limit<=0 表示不限制。
+func applySkipLimit(docs []bson.M, skip, limit int) []bson.M {
+	if skip > 0 {
+		if skip >= len(docs) {
+			return docs[:0]
+		}
+		docs = docs[skip:]
+	}
+	if limit > 0 && len(docs) > limit {
+		docs = docs[:limit]
+	}
+	return docs
 }
 
 // Count 返回满足条件的文档数量。
@@ -77,7 +252,7 @@ func (c *Collection) update(filter, update bson.M, onlyOne bool) (int, error) {
 	if onlyOne {
 		limit = 1
 	}
-	docs, keys, err := c.scanMatching(matcher, limit)
+	docs, keys, err := c.scanMatchingFilter(filter, matcher, limit)
 	if err != nil {
 		c.engine.metrics.IncError()
 		return 0, err
@@ -85,6 +260,8 @@ func (c *Collection) update(filter, update bson.M, onlyOne bool) (int, error) {
 
 	modified := 0
 	for i, doc := range docs {
+		// 更新前深拷贝原文档，供二级索引移除旧值。
+		oldDoc := deepCopyDoc(doc)
 		// 应用更新操作符，得到新文档。
 		if err := applyUpdate(doc, update); err != nil {
 			c.engine.metrics.IncError()
@@ -100,6 +277,8 @@ func (c *Collection) update(filter, update bson.M, onlyOne bool) (int, error) {
 			c.engine.metrics.IncError()
 			return modified, err
 		}
+		// 维护二级索引：移除旧值、加入新值。
+		c.engine.indexes.onUpdate(c.namespace, oldDoc, doc, string(keys[i]))
 		modified++
 	}
 	return modified, nil
@@ -143,6 +322,13 @@ func applyUpdate(doc, update bson.M) error {
 }
 
 // applyUpdateOperator 应用单个更新操作符。
+// 支持的更新操作符：
+//   - $set: 设置字段值
+//   - $unset: 删除字段
+//   - $inc: 数值自增
+//   - $push: 向数组字段尾部追加元素
+//   - $pull: 从数组中移除匹配的元素
+//   - $addToSet: 仅当元素不存在时向数组追加
 func applyUpdateOperator(doc bson.M, op string, fields bson.M) error {
 	switch op {
 	case "$set":
@@ -156,6 +342,30 @@ func applyUpdateOperator(doc bson.M, op string, fields bson.M) error {
 	case "$inc":
 		for k, v := range fields {
 			if err := incField(doc, k, v); err != nil {
+				return err
+			}
+		}
+	case "$push":
+		// $push: 向指定字段的数组末尾追加一个元素。
+		// 若字段不存在，则创建只含该元素的数组。
+		// 若字段存在但不是数组，返回类型错误。
+		for k, v := range fields {
+			if err := pushToArray(doc, k, v); err != nil {
+				return err
+			}
+		}
+	case "$pull":
+		// $pull: 从数组中移除所有等于指定值的元素。
+		// 若字段不存在或不是数组，不报错也不做任何操作（MongoDB 语义）。
+		for k, v := range fields {
+			pullFromArray(doc, k, v)
+		}
+	case "$addToSet":
+		// $addToSet: 仅当元素不存在于数组时追加，保证数组元素唯一。
+		// 若字段不存在，则创建只含该元素的数组。
+		// 若字段存在但不是数组，返回类型错误。
+		for k, v := range fields {
+			if err := addToSetArray(doc, k, v); err != nil {
 				return err
 			}
 		}
@@ -200,6 +410,154 @@ func toNumber(v any) (float64, bool) {
 	}
 }
 
+// ---- 数组更新操作符辅助函数 ----
+
+// toSlice 将各种数组表示统一转换为 []any。
+// 支持 []any、bson.A 以及 nil（返回空切片）。
+func toSlice(v any) ([]any, bool) {
+	switch a := v.(type) {
+	case []any:
+		return a, true
+	case bson.A:
+		return []any(a), true
+	default:
+		return nil, false
+	}
+}
+
+// valuesEqual 判断两个值是否相等，供数组操作符比较使用。
+// 目前支持标量类型的直接比较（==），复杂类型（文档/数组）仅做浅层比较。
+func valuesEqual(a, b any) bool {
+	switch va := a.(type) {
+	case string:
+		if vb, ok := b.(string); ok {
+			return va == vb
+		}
+	case int:
+		if vb, ok := b.(int); ok {
+			return va == vb
+		}
+		return valuesEqual(float64(va), b)
+	case int32:
+		if vb, ok := b.(int32); ok {
+			return va == vb
+		}
+		return valuesEqual(float64(va), b)
+	case int64:
+		if vb, ok := b.(int64); ok {
+			return va == vb
+		}
+		return valuesEqual(float64(va), b)
+	case float64:
+		if vb, ok := b.(float64); ok {
+			return va == vb
+		}
+		// 跨数值类型比较：统一以 float64 为基准。
+		if vi, ok := b.(int); ok {
+			return va == float64(vi)
+		}
+		if vi32, ok := b.(int32); ok {
+			return va == float64(vi32)
+		}
+		if vi64, ok := b.(int64); ok {
+			return va == float64(vi64)
+		}
+	case bool:
+		if vb, ok := b.(bool); ok {
+			return va == vb
+		}
+	}
+	return false
+}
+
+// pushToArray 向文档指定字段的数组末尾追加一个元素。
+//
+// 参数说明：
+//   - doc: 目标文档，函数会就地修改该文档
+//   - field: 目标字段名
+//   - value: 要追加的元素值
+//
+// 行为规则：
+//   - 若字段不存在，则创建仅含 value 的数组
+//   - 若字段存在且是数组，在末尾追加 value
+//   - 若字段存在但不是数组，返回 CodeBadValue 错误
+func pushToArray(doc bson.M, field string, value any) error {
+	existing, exists := doc[field]
+	if !exists {
+		// 字段不存在：创建新数组。
+		doc[field] = []any{value}
+		return nil
+	}
+	arr, ok := toSlice(existing)
+	if !ok {
+		return errs.Newf(errs.CodeTypeMismatch, "$push 目标字段不是数组: %s", field)
+	}
+	doc[field] = append(arr, value)
+	return nil
+}
+
+// pullFromArray 从数组字段中移除所有等于指定值的元素。
+//
+// 参数说明：
+//   - doc: 目标文档，函数会就地修改该文档
+//   - field: 目标字段名
+//   - value: 要移除的元素值（使用 valuesEqual 比较）
+//
+// 行为规则：
+//   - 若字段不存在或不是数组，不做任何操作（MongoDB 幂等语义）
+//   - 移除所有等于 value 的元素（不是只移除第一个）
+//   - 若移除后数组为空，字段保留为一个空数组
+func pullFromArray(doc bson.M, field string, value any) {
+	existing, exists := doc[field]
+	if !exists {
+		return
+	}
+	arr, ok := toSlice(existing)
+	if !ok {
+		return
+	}
+	// 新建切片，仅保留不等于 value 的元素。
+	result := make([]any, 0, len(arr))
+	for _, item := range arr {
+		if !valuesEqual(item, value) {
+			result = append(result, item)
+		}
+	}
+	doc[field] = result
+}
+
+// addToSetArray 仅当元素不存在于数组中时追加。
+//
+// 参数说明：
+//   - doc: 目标文档，函数会就地修改该文档
+//   - field: 目标字段名
+//   - value: 要追加的元素值
+//
+// 行为规则：
+//   - 若字段不存在，则创建仅含 value 的数组
+//   - 若字段存在且是数组，仅在 value 不存在于数组中时追加
+//   - 若字段存在但不是数组，返回 CodeTypeMismatch 错误
+func addToSetArray(doc bson.M, field string, value any) error {
+	existing, exists := doc[field]
+	if !exists {
+		doc[field] = []any{value}
+		return nil
+	}
+	arr, ok := toSlice(existing)
+	if !ok {
+		return errs.Newf(errs.CodeTypeMismatch, "$addToSet 目标字段不是数组: %s", field)
+	}
+	// 检查 value 是否已存在于数组中。
+	for _, item := range arr {
+		if valuesEqual(item, value) {
+			return nil // 已存在，不做任何操作
+		}
+	}
+	// 不存在则追加。
+	doc[field] = append(arr, value)
+	return nil
+}
+
 // DeleteMany 删除所有满足条件的文档，返回删除数量。
 func (c *Collection) DeleteMany(filter bson.M) (int, error) {
 	return c.delete(filter, false)
@@ -225,18 +583,20 @@ func (c *Collection) delete(filter bson.M, onlyOne bool) (int, error) {
 	if onlyOne {
 		limit = 1
 	}
-	_, keys, err := c.scanMatching(matcher, limit)
+	docs, keys, err := c.scanMatchingFilter(filter, matcher, limit)
 	if err != nil {
 		c.engine.metrics.IncError()
 		return 0, err
 	}
 
 	deleted := 0
-	for _, key := range keys {
+	for i, key := range keys {
 		if err := c.engine.store.Delete(key); err != nil {
 			c.engine.metrics.IncError()
 			return deleted, err
 		}
+		// 维护二级索引：从索引中移除被删文档。
+		c.engine.indexes.onDelete(c.namespace, docs[i], string(key))
 		deleted++
 	}
 	return deleted, nil

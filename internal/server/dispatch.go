@@ -8,9 +8,10 @@ package server
 import (
 	"strings"
 
+	"go.mongodb.org/mongo-driver/bson"
+
 	"github.com/gomongo/godb/internal/engine"
 	"github.com/gomongo/godb/internal/errs"
-	"go.mongodb.org/mongo-driver/bson"
 )
 
 // commandContext 承载单条命令处理所需的上下文。
@@ -59,12 +60,40 @@ func (s *Server) dispatch(cmd bson.D) bson.D {
 		return s.handleInsert(ctx)
 	case "find":
 		return s.handleFind(ctx)
+	case "getmore":
+		return s.handleGetMore(ctx)
+	case "killcursors":
+		return s.handleKillCursors(ctx)
 	case "update":
 		return s.handleUpdate(ctx)
 	case "delete":
 		return s.handleDelete(ctx)
 	case "count":
 		return s.handleCount(ctx)
+	case "findandmodify":
+		return s.handleFindAndModify(ctx)
+	case "bulkwrite":
+		return s.handleBulkWrite(ctx)
+	case "aggregate":
+		return s.handleAggregate(ctx)
+	case "createindexes":
+		return s.handleCreateIndexes(ctx)
+	case "listindexes":
+		return s.handleListIndexes(ctx)
+	case "dropindexes":
+		return s.handleDropIndexes(ctx)
+	case "createuser":
+		return s.handleCreateUser(ctx)
+	case "updateuser":
+		return s.handleUpdateUser(ctx)
+	case "dropuser":
+		return s.handleDropUser(ctx)
+	case "usersinfo":
+		return s.handleUsersInfo(ctx)
+	case "saslstart":
+		return s.handleSaslStart(ctx)
+	case "saslcontinue":
+		return s.handleSaslContinue(ctx)
 	default:
 		return errorResponse(errs.Newf(errs.CodeCommandNotFound, "不支持的命令: %s", name))
 	}
@@ -106,6 +135,16 @@ func codeName(code errs.Code) string {
 		return "FailedToParse"
 	case errs.CodeTypeMismatch:
 		return "TypeMismatch"
+	case errs.CodeCursorNotFound:
+		return "CursorNotFound"
+	case errs.CodeAuthenticationFailed:
+		return "AuthenticationFailed"
+	case errs.CodeUserNotFound:
+		return "UserNotFound"
+	case errs.CodeUserAlreadyExists:
+		return "UserAlreadyExists"
+	case errs.CodeUnauthorized:
+		return "Unauthorized"
 	default:
 		return "InternalError"
 	}

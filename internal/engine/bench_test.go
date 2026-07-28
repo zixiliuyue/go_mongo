@@ -4,8 +4,9 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/gomongo/godb/internal/storage"
 	"go.mongodb.org/mongo-driver/bson"
+
+	"github.com/gomongo/godb/internal/storage"
 )
 
 // benchCollection 创建用于基准测试的集合。

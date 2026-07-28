@@ -5,8 +5,10 @@
 package server
 
 import (
-	"github.com/gomongo/godb/internal/errs"
 	"go.mongodb.org/mongo-driver/bson"
+
+	"github.com/gomongo/godb/internal/engine"
+	"github.com/gomongo/godb/internal/errs"
 )
 
 // toBSONM 将任意 bson 文档值统一转换为 bson.M，便于按键访问。
@@ -83,7 +85,8 @@ func insertResultWithError(n int, err error) bson.D {
 	}
 }
 
-// handleFind 处理 find 命令：{find: <coll>, filter: {...}, limit: N}。
+// handleFind 处理 find 命令：
+// {find: <coll>, filter: {...}, sort: {...}, skip: N, limit: N, projection: {...}}。
 // 结果以 cursor.firstBatch 形式返回，cursor id 固定为 0（一次性返回，无分页游标）。
 func (s *Server) handleFind(ctx *commandContext) bson.D {
 	coll, _ := firstKey(ctx.command)
@@ -93,26 +96,171 @@ func (s *Server) handleFind(ctx *commandContext) bson.D {
 	if !ok {
 		return errorResponse(errs.New(errs.CodeBadValue, "filter 必须是文档"))
 	}
-	limit := intFromCommand(lookup(ctx.command, "limit"))
+	sortFields, err := parseSort(lookup(ctx.command, "sort"))
+	if err != nil {
+		return errorResponse(err)
+	}
+	projection, ok := toBSONM(lookup(ctx.command, "projection"))
+	if !ok {
+		return errorResponse(errs.New(errs.CodeBadValue, "projection 必须是文档"))
+	}
 
 	collection := ctx.engine.Collection(ctx.namespace(collName))
-	docs, err := collection.Find(filter, limit)
+	docs, err := collection.FindWith(engine.FindOptions{
+		Filter:     filter,
+		Sort:       sortFields,
+		Skip:       intFromCommand(lookup(ctx.command, "skip")),
+		Limit:      intFromCommand(lookup(ctx.command, "limit")),
+		Projection: projection,
+	})
 	if err != nil {
 		return errorResponse(err)
 	}
 
-	batch := make(bson.A, 0, len(docs))
-	for _, d := range docs {
-		batch = append(batch, d)
-	}
+	ns := ctx.namespace(collName)
+	// 按 batchSize 切分：首批随 find 返回，剩余部分登记为服务端游标供 getMore 拉取。
+	batchSize := batchSizeFromCommand(lookup(ctx.command, "batchSize"))
+	first, cursorID := s.makeFirstBatch(ns, docs, batchSize)
+
 	return bson.D{
 		{Key: "cursor", Value: bson.D{
-			{Key: "id", Value: int64(0)},
-			{Key: "ns", Value: ctx.namespace(collName)},
-			{Key: "firstBatch", Value: batch},
+			{Key: "id", Value: cursorID},
+			{Key: "ns", Value: ns},
+			{Key: "firstBatch", Value: first},
 		}},
 		{Key: "ok", Value: 1.0},
 	}
+}
+
+// makeFirstBatch 将全量结果按 batchSize 切分为首批，并在有剩余时登记游标。
+// 返回首批文档数组与 cursorID（无剩余时为 0）。
+func (s *Server) makeFirstBatch(ns string, docs []bson.M, batchSize int) (bson.A, int64) {
+	if batchSize <= 0 {
+		batchSize = defaultBatchSize
+	}
+	firstCount := len(docs)
+	if firstCount > batchSize {
+		firstCount = batchSize
+	}
+
+	first := make(bson.A, 0, firstCount)
+	for _, d := range docs[:firstCount] {
+		first = append(first, d)
+	}
+
+	var cursorID int64
+	if firstCount < len(docs) {
+		// 复制剩余部分，交由游标管理器持有。
+		remaining := make([]bson.M, len(docs)-firstCount)
+		copy(remaining, docs[firstCount:])
+		cursorID = s.cursors.register(ns, remaining)
+	}
+	return first, cursorID
+}
+
+// batchSizeFromCommand 从命令中提取 batchSize；未指定或非正数时返回 0（由调用方取默认值）。
+func batchSizeFromCommand(v any) int {
+	n := intFromCommand(v)
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// handleGetMore 处理 getMore 命令：{getMore: <cursorId>, collection: <coll>, batchSize: N}。
+// 从服务端游标取下一批文档；游标耗尽后 id 归 0，不存在的游标返回 CursorNotFound。
+func (s *Server) handleGetMore(ctx *commandContext) bson.D {
+	cursorID := int64FromCommand(lookup(ctx.command, "getMore"))
+	collName, _ := lookup(ctx.command, "collection").(string)
+	batchSize := batchSizeFromCommand(lookup(ctx.command, "batchSize"))
+
+	batch, exhausted, ok := s.cursors.nextBatch(cursorID, batchSize)
+	if !ok {
+		return errorResponse(errs.Newf(errs.CodeCursorNotFound, "游标不存在或已耗尽: %d", cursorID))
+	}
+
+	next := make(bson.A, 0, len(batch))
+	for _, d := range batch {
+		next = append(next, d)
+	}
+	// 耗尽后返回 id=0，通知客户端无需再拉取。
+	respID := cursorID
+	if exhausted {
+		respID = 0
+	}
+	return bson.D{
+		{Key: "cursor", Value: bson.D{
+			{Key: "id", Value: respID},
+			{Key: "ns", Value: ctx.namespace(collName)},
+			{Key: "nextBatch", Value: next},
+		}},
+		{Key: "ok", Value: 1.0},
+	}
+}
+
+// handleKillCursors 处理 killCursors 命令：{killCursors: <coll>, cursors: [<id>...]}。
+// 返回成功删除的 cursorsKilled 与未找到的 cursorsNotFound，兼容 MongoDB 响应结构。
+func (s *Server) handleKillCursors(ctx *commandContext) bson.D {
+	arr, ok := toArray(lookup(ctx.command, "cursors"))
+	if !ok {
+		return errorResponse(errs.New(errs.CodeBadValue, "cursors 必须是数组"))
+	}
+
+	killed := bson.A{}
+	notFound := bson.A{}
+	for _, item := range arr {
+		id := int64FromCommand(item)
+		if s.cursors.kill(id) {
+			killed = append(killed, id)
+		} else {
+			notFound = append(notFound, id)
+		}
+	}
+	return bson.D{
+		{Key: "cursorsKilled", Value: killed},
+		{Key: "cursorsNotFound", Value: notFound},
+		{Key: "cursorsAlive", Value: bson.A{}},
+		{Key: "cursorsUnknown", Value: bson.A{}},
+		{Key: "ok", Value: 1.0},
+	}
+}
+
+// int64FromCommand 从命令值中提取 int64，兼容 int32/int64/float64/int。
+func int64FromCommand(v any) int64 {
+	switch n := v.(type) {
+	case int:
+		return int64(n)
+	case int32:
+		return int64(n)
+	case int64:
+		return n
+	case float64:
+		return int64(n)
+	default:
+		return 0
+	}
+}
+
+// parseSort 将命令中的 sort 规格（{field: 1|-1, ...}）解析为引擎排序字段列表。
+// 因 OP_MSG 解码得到的是有序的 bson.D，这里保留字段顺序作为多级排序键的优先级。
+func parseSort(v any) ([]engine.SortField, error) {
+	if v == nil {
+		return nil, nil
+	}
+	var fields []engine.SortField
+	switch spec := v.(type) {
+	case bson.D:
+		for _, e := range spec {
+			fields = append(fields, engine.SortField{Field: e.Key, Order: intFromCommand(e.Value)})
+		}
+	case bson.M:
+		for k, val := range spec {
+			fields = append(fields, engine.SortField{Field: k, Order: intFromCommand(val)})
+		}
+	default:
+		return nil, errs.New(errs.CodeBadValue, "sort 必须是文档")
+	}
+	return fields, nil
 }
 
 // handleUpdate 处理 update 命令：{update: <coll>, updates: [{q, u, multi}]}。
@@ -203,6 +351,55 @@ func (s *Server) handleCount(ctx *commandContext) bson.D {
 		return errorResponse(err)
 	}
 	return bson.D{{Key: "n", Value: int32(n)}, {Key: "ok", Value: 1.0}}
+}
+
+// handleAggregate 处理 aggregate 命令：
+// {aggregate: <coll>, pipeline: [ {$stage: <spec>}, ... ], cursor: {...}}。
+// 结果以 cursor.firstBatch 形式返回（与 find 一致），并按 batchSize 分批登记游标。
+func (s *Server) handleAggregate(ctx *commandContext) bson.D {
+	coll, _ := firstKey(ctx.command)
+	collName, _ := lookup(ctx.command, coll).(string)
+
+	arr, ok := toArray(lookup(ctx.command, "pipeline"))
+	if !ok {
+		return errorResponse(errs.New(errs.CodeBadValue, "pipeline 必须是数组"))
+	}
+	stages := make([]bson.M, 0, len(arr))
+	for _, item := range arr {
+		stage, ok := toBSONM(item)
+		if !ok {
+			return errorResponse(errs.New(errs.CodeBadValue, "pipeline 阶段必须是文档"))
+		}
+		stages = append(stages, stage)
+	}
+
+	collection := ctx.engine.Collection(ctx.namespace(collName))
+	docs, err := collection.Aggregate(stages)
+	if err != nil {
+		return errorResponse(err)
+	}
+
+	ns := ctx.namespace(collName)
+	batchSize := aggregateBatchSize(lookup(ctx.command, "cursor"))
+	first, cursorID := s.makeFirstBatch(ns, docs, batchSize)
+
+	return bson.D{
+		{Key: "cursor", Value: bson.D{
+			{Key: "id", Value: cursorID},
+			{Key: "ns", Value: ns},
+			{Key: "firstBatch", Value: first},
+		}},
+		{Key: "ok", Value: 1.0},
+	}
+}
+
+// aggregateBatchSize 从 aggregate 命令的 cursor 选项中提取 batchSize；缺省返回 0。
+func aggregateBatchSize(v any) int {
+	spec, ok := toBSONM(v)
+	if !ok {
+		return 0
+	}
+	return batchSizeFromCommand(spec["batchSize"])
 }
 
 // intFromCommand 从命令值中提取整数，兼容 int32/int64/float64/int。

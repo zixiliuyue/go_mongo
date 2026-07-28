@@ -292,23 +292,37 @@ type KeyValue struct {
 
 // Scan 遍历所有有效键值对，对每一项调用 fn。fn 返回 error 时中止遍历。
 // 为避免长时间持锁，先在读锁内快照索引项，再在锁外读取磁盘数据。
+// 遍历顺序按记录的写入位置（fileID, offset）稳定排序，即日志结构存储的写入
+// 顺序，保证扫描结果确定可复现（避免 Go map 迭代的随机性）。
 func (s *Store) Scan(fn func(kv KeyValue) error) error {
 	s.mu.RLock()
-	snapshot := make(map[string]entry, len(s.keydir))
+	type keyEntry struct {
+		key string
+		ent entry
+	}
+	items := make([]keyEntry, 0, len(s.keydir))
 	for k, v := range s.keydir {
-		snapshot[k] = v
+		items = append(items, keyEntry{key: k, ent: v})
 	}
 	s.mu.RUnlock()
 
-	for k, ent := range snapshot {
+	// 按写入位置排序：先按文件编号，再按文件内偏移，得到稳定的写入顺序。
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].ent.fileID != items[j].ent.fileID {
+			return items[i].ent.fileID < items[j].ent.fileID
+		}
+		return items[i].ent.offset < items[j].ent.offset
+	})
+
+	for _, it := range items {
 		// 读取时再次加读锁，保证文件句柄读取的并发安全。
 		s.mu.RLock()
-		value, err := s.readValueAt(ent)
+		value, err := s.readValueAt(it.ent)
 		s.mu.RUnlock()
 		if err != nil {
 			return err
 		}
-		if err := fn(KeyValue{Key: []byte(k), Value: value}); err != nil {
+		if err := fn(KeyValue{Key: []byte(it.key), Value: value}); err != nil {
 			return err
 		}
 	}
@@ -341,7 +355,8 @@ func (s *Store) Close() error {
 	defer s.mu.Unlock()
 
 	if s.activeFile != nil {
-		s.activeFile.Sync()
+		// 关闭前尽力刷盘；此处的刷盘错误不影响关闭流程，仅记录到返回值语义之外。
+		_ = s.activeFile.Sync()
 	}
 	// 关闭所有读句柄（活动文件也在其中，避免重复关闭）。
 	closed := make(map[*os.File]bool)

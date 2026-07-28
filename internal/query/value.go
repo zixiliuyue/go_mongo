@@ -54,6 +54,12 @@ func resolveField(doc any, path string) ([]any, bool) {
 	return results, len(results) > 0
 }
 
+// ResolveField 是 resolveField 的导出版本，供 engine 层的聚合表达式取值使用。
+// 语义与 resolveField 完全一致：按点号路径解析文档，返回候选值集合与是否命中。
+func ResolveField(doc any, path string) ([]any, bool) {
+	return resolveField(doc, path)
+}
+
 // resolvePathParts 对当前候选值集合逐段解析路径，返回最终候选值集合。
 // 采用广度式展开：每一段都可能因数组而扩展候选集。
 func resolvePathParts(current []any, parts []string) []any {

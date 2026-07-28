@@ -18,7 +18,7 @@ else
 	EXT :=
 endif
 
-.PHONY: all build test lint clean run fmt vet bench cover tidy help
+.PHONY: all build test lint clean run fmt vet bench cover tidy help docker-build docker-run
 
 # 默认目标：格式化 + 构建 + 测试。
 all: fmt build test
@@ -46,11 +46,12 @@ cover: test
 	go tool cover -html=$(COVER_FILE) -o $(COVER_HTML)
 	@echo ">> 报告已生成: $(COVER_HTML)"
 
-## lint: 使用 go vet 与 golint 进行静态检查。
-## 注意：golint 需通过 `go install golang.org/x/lint/golint@latest` 安装。
+## lint: 使用 golangci-lint 进行全面的静态代码检查。
+## 先运行 go vet，再执行 golangci-lint 配置中启用的全部检查器。
 lint: vet
-	@echo ">> 运行 golint 静态检查..."
-	@golint $(PKG) || echo "提示: 若未安装 golint, 请执行 go install golang.org/x/lint/golint@latest"
+	@echo ">> 运行 golangci-lint 静态检查..."
+	@which golangci-lint >/dev/null 2>&1 || { echo "错误: 请先安装 golangci-lint, 参见 https://golangci-lint.run/usage/install/"; exit 1; }
+	golangci-lint run ./...
 
 ## vet: 运行 go vet 检查常见错误。
 vet:
@@ -81,6 +82,16 @@ clean:
 	@echo ">> 清理构建产物..."
 	go clean
 	rm -rf $(BIN_DIR) $(COVER_FILE) $(COVER_HTML) data
+
+## docker-build: 使用 Docker 构建镜像。
+docker-build:
+	@echo ">> 构建 Docker 镜像..."
+	docker build -t godb:latest -t godb:$(shell git rev-parse --short HEAD) .
+
+## docker-run: 以 Docker 方式运行服务器（默认配置）。
+docker-run: docker-build
+	@echo ">> 启动 Docker 容器..."
+	docker run -p 27017:27017 -v $(shell pwd)/data:/data godb:latest
 
 ## help: 显示可用目标列表。
 help:

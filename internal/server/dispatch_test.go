@@ -3,10 +3,12 @@ package server
 import (
 	"testing"
 
+	"go.mongodb.org/mongo-driver/bson"
+
 	"github.com/gomongo/godb/internal/engine"
+	"github.com/gomongo/godb/internal/errs"
 	"github.com/gomongo/godb/internal/logger"
 	"github.com/gomongo/godb/internal/storage"
-	"go.mongodb.org/mongo-driver/bson"
 )
 
 // newTestServer 创建一个基于临时目录的服务器实例（不监听网络）。
@@ -138,5 +140,27 @@ func TestInsertMissingDocuments(t *testing.T) {
 	})
 	if respValue(resp, "ok") != 0.0 {
 		t.Errorf("期望缺少 documents 时 ok=0: %+v", resp)
+	}
+}
+
+// TestCodeName 覆盖 codeName 函数的所有错误码分支。
+func TestCodeName(t *testing.T) {
+	tests := []struct {
+		code errs.Code
+		want string
+	}{
+		{errs.CodeDuplicateKey, "DuplicateKey"},
+		{errs.CodeNamespaceNotFound, "NamespaceNotFound"},
+		{errs.CodeCommandNotFound, "CommandNotFound"},
+		{errs.CodeBadValue, "BadValue"},
+		{errs.CodeFailedToParse, "FailedToParse"},
+		{errs.CodeTypeMismatch, "TypeMismatch"},
+		{errs.CodeInternalError, "InternalError"}, // default 分支
+	}
+	for _, tc := range tests {
+		got := codeName(tc.code)
+		if got != tc.want {
+			t.Errorf("codeName(%d) = %q, 期望 %q", tc.code, got, tc.want)
+		}
 	}
 }

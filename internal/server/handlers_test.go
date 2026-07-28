@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"go.mongodb.org/mongo-driver/bson"
+
+	"github.com/gomongo/godb/internal/errs"
 )
 
 // TestHandlerBadArguments 覆盖各命令处理器对非法参数的错误响应。
@@ -91,5 +93,97 @@ func TestFindInvalidFilterCompile(t *testing.T) {
 	})
 	if respValue(r, "ok") != 0.0 {
 		t.Errorf("期望非法过滤条件返回 ok=0: %+v", r)
+	}
+}
+
+// TestInsertResultWithError 验证 insertResultWithError 的响应文档格式。
+func TestInsertResultWithError(t *testing.T) {
+	err := errs.New(errs.CodeDuplicateKey, "重复的 _id")
+	resp := insertResultWithError(5, err)
+
+	if respValue(resp, "n") != int32(5) {
+		t.Errorf("期望 n=5, 实际 %v", respValue(resp, "n"))
+	}
+	if respValue(resp, "ok") != 1.0 {
+		t.Errorf("期望 ok=1, 实际 %v", respValue(resp, "ok"))
+	}
+	writeErrors, ok := respValue(resp, "writeErrors").(bson.A)
+	if !ok || len(writeErrors) != 1 {
+		t.Fatalf("期望 writeErrors 为长度为 1 的数组: %+v", resp)
+	}
+	firstErr, ok := writeErrors[0].(bson.D)
+	if !ok {
+		t.Fatalf("期望 writeErrors[0] 为 bson.D")
+	}
+	if respValue(firstErr, "index") != int32(5) {
+		t.Errorf("期望 index=5, 实际 %v", respValue(firstErr, "index"))
+	}
+	if respValue(firstErr, "code") != int32(errs.CodeDuplicateKey) {
+		t.Errorf("期望 code=%d, 实际 %v", errs.CodeDuplicateKey, respValue(firstErr, "code"))
+	}
+	if respValue(firstErr, "errmsg") != err.Error() {
+		t.Errorf("期望 errmsg=%q, 实际 %v", err.Error(), respValue(firstErr, "errmsg"))
+	}
+}
+
+// TestIntFromCommand 覆盖 intFromCommand 的所有类型分支。
+func TestIntFromCommand(t *testing.T) {
+	tests := []struct {
+		name string
+		val  any
+		want int
+	}{
+		{"int32", int32(42), 42},
+		{"int64", int64(99), 99},
+		{"float64", float64(3.14), 3},
+		{"int", 100, 100},
+		{"nil", nil, 0},      // default 分支
+		{"string", "abc", 0}, // default 分支
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := intFromCommand(tc.val)
+			if got != tc.want {
+				t.Errorf("intFromCommand(%v) = %d, 期望 %d", tc.val, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestToBSONM 覆盖 toBSONM 的 nil 分支。
+func TestToBSONM(t *testing.T) {
+	// nil 应返回空 bson.M 且 ok=true。
+	m, ok := toBSONM(nil)
+	if !ok {
+		t.Error("期望 nil 返回 ok=true")
+	}
+	if m == nil {
+		t.Error("期望 nil 返回非 nil 的 bson.M")
+	}
+	if len(m) != 0 {
+		t.Errorf("期望空 bson.M, 实际 %v", m)
+	}
+
+	// 其他类型应返回 false。
+	if _, ok := toBSONM(123); ok {
+		t.Error("期望非文档类型返回 false")
+	}
+}
+
+// TestToArray 覆盖 toArray 的 bson.A 分支。
+func TestToArray(t *testing.T) {
+	// bson.A 类型。
+	a := bson.A{"a", "b"}
+	arr, ok := toArray(a)
+	if !ok {
+		t.Error("期望 bson.A 返回 ok=true")
+	}
+	if len(arr) != 2 || arr[0] != "a" || arr[1] != "b" {
+		t.Errorf("期望 [a b], 实际 %v", arr)
+	}
+
+	// 其他类型应返回 false。
+	if _, ok := toArray(123); ok {
+		t.Error("期望非数组类型返回 false")
 	}
 }

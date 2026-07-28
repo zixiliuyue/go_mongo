@@ -54,6 +54,17 @@ func toFloat(v any) (float64, bool) {
 	}
 }
 
+// CompareValues 比较两个值 a、b，返回：
+//
+//	-1 表示 a < b；0 表示 a == b；1 表示 a > b。
+//
+// 该函数是 compare 的公开导出版本，供 engine 层排序等场景使用。
+// 比较规则：先比类型序号，类型不同直接按序号比较；
+// 类型相同则按各自的自然顺序比较。
+func CompareValues(a, b any) int {
+	return compare(a, b)
+}
+
 // compare 比较两个值 a、b，返回：
 //
 //	-1 表示 a < b；0 表示 a == b；1 表示 a > b。

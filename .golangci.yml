@@ -1,0 +1,55 @@
+# golangci-lint configuration
+# 字节跳动企业级 Go 代码规范检查配置
+# 参考: https://golangci-lint.run/usage/configuration/
+
+run:
+  timeout: 5m
+  tests: true
+
+issues:
+  exclude-dirs:
+    - bin
+    - vendor
+  exclude-rules:
+    - path: _test\.go
+      linters:
+        - errcheck
+        - bodyclose
+        - noctx
+    - path: cmd/server/main\.go
+      linters:
+        - errcheck
+  max-per-linter: 0
+  max-same-issues: 0
+
+linters:
+  enable:
+    - gofmt          # 检查代码是否已格式化
+    - goimports      # 检查导入语句排序与分组
+    - govet          # Go 官方静态分析
+    - staticcheck    # 高可信度静态分析
+    - errcheck       # 检查未处理的错误返回值
+    - ineffassign    # 检查无效赋值
+    - unused         # 检查未使用的代码
+    - gosimple       # 简化代码建议
+    - misspell       # 检查拼写错误
+    - unconvert      # 检查不必要的类型转换
+    - prealloc       # 建议预分配切片
+    - bodyclose      # 检查 HTTP 响应体是否关闭
+    - noctx          # 检查未使用 context 的 HTTP 请求
+
+linters-settings:
+  gofmt:
+    simplify: true
+  goimports:
+    local-prefixes: github.com/gomongo/godb
+  misspell:
+    locale: US
+  staticcheck:
+    checks:
+      - "all"
+      - "-SA1019"
+  prealloc:
+    simple: true
+    range-loops: true
+    for-loops: true

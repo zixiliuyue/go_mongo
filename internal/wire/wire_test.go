@@ -131,3 +131,18 @@ func TestDecodeOpMsgTooShort(t *testing.T) {
 		t.Error("期望过短负载报错")
 	}
 }
+
+// TestReadBSONDocInvalidLength 验证 readBSONDoc 的非法长度分支。
+func TestReadBSONDocInvalidLength(t *testing.T) {
+	// docLen < 5：前 4 字节声明长度为 3。
+	data := []byte{3, 0, 0, 0}
+	if _, _, err := readBSONDoc(data); err == nil {
+		t.Error("期望 docLen<5 时报错")
+	}
+
+	// docLen > len(data)：前 4 字节声明长度为 100（超出实际数据长度）。
+	data2 := []byte{100, 0, 0, 0, 1, 2, 3}
+	if _, _, err := readBSONDoc(data2); err == nil {
+		t.Error("期望 docLen>len(data) 时报错")
+	}
+}

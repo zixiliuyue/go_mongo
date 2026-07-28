@@ -10,31 +10,80 @@ package engine
 
 import (
 	"bytes"
+	"sync"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 
 	"github.com/gomongo/godb/internal/errs"
 	"github.com/gomongo/godb/internal/metrics"
 	"github.com/gomongo/godb/internal/query"
 	"github.com/gomongo/godb/internal/storage"
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 // nsSeparator 分隔命名空间与文档 _id，使用不可见字节避免与正常内容冲突。
 const nsSeparator = '\x00'
 
+// Store 抽象了引擎层对底层存储的最小依赖。
+//
+// 通过依赖倒置（面向接口而非具体实现），引擎层不再耦合具体的存储引擎，
+// 从而：
+//   - 便于单元测试注入内存 mock，无需真实磁盘；
+//   - 便于未来替换存储实现（如 LSM-Tree、内存引擎）而不改动引擎层；
+//   - 明确了层间契约，符合“单向依赖、依赖抽象”的分层原则。
+//
+// 该接口由 storage.Store 实现。
+type Store interface {
+	// Get 根据 key 读取最新的 value；key 不存在时返回错误。
+	Get(key []byte) ([]byte, error)
+	// Put 写入一个键值对。
+	Put(key, value []byte) error
+	// Delete 删除一个键（幂等）。
+	Delete(key []byte) error
+	// Scan 遍历所有有效键值对，对每一项调用 fn；fn 返回 error 时中止遍历。
+	Scan(fn func(kv storage.KeyValue) error) error
+}
+
 // Engine 是数据库引擎实例，持有底层存储与指标收集器。
 type Engine struct {
-	store   *storage.Store
+	store   Store
 	metrics *metrics.Metrics
+	indexes *indexManager
+
+	// writeMu 用于将“读-改-写”复合操作（findAndModify、bulkWrite 单条操作）
+	// 串行化，保证其相对于其他复合写操作的原子性。底层存储自身对单次
+	// Put/Delete 已并发安全，此锁仅覆盖需要跨多次存储访问保持一致的场景。
+	writeMu sync.Mutex
 }
 
 // New 基于已打开的存储引擎创建数据库引擎。metrics 可为 nil。
-func New(store *storage.Store, m *metrics.Metrics) *Engine {
+// store 参数接受任意实现了 Store 接口的存储引擎。
+// 构造时会从存储中加载已持久化的索引目录并重建内存索引（重启后索引自动恢复）。
+func New(store Store, m *metrics.Metrics) *Engine {
 	if m == nil {
 		m = metrics.New()
 	}
-	return &Engine{store: store, metrics: m}
+	e := &Engine{store: store, metrics: m, indexes: newIndexManager(store)}
+	// 尽力重建索引；加载失败不阻断引擎启动，仅退化为无二级索引（查询回退全扫描）。
+	_ = e.rebuildIndexes()
+	return e
+}
+
+// rebuildIndexes 读取持久化的索引目录，逐个重建内存索引并回填文档。
+// 重建过程不再重复写目录（persist=false），避免重复落盘。
+func (e *Engine) rebuildIndexes() error {
+	entries, err := loadCatalogEntries(e.store)
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		coll := e.Collection(ent.NS)
+		if err := e.indexes.create(ent.NS, ent.Name, ent.Keys, false, coll.backfillIndex); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Collection 返回指定命名空间（形如 "db.coll"）的集合句柄。
@@ -127,6 +176,8 @@ func (c *Collection) InsertOne(doc bson.M) (any, error) {
 		c.engine.metrics.IncError()
 		return nil, err
 	}
+	// 维护该集合上的二级索引。
+	c.engine.indexes.onInsert(c.namespace, doc, string(key))
 	return id, nil
 }
 
@@ -177,6 +228,43 @@ func (c *Collection) scanMatching(matcher *query.Matcher, limit int) ([]bson.M, 
 	if limit > 0 && len(docs) > limit {
 		docs = docs[:limit]
 		keys = keys[:limit]
+	}
+	return docs, keys, nil
+}
+
+// scanMatchingFilter 是带索引优化的匹配扫描：当过滤条件可命中某个二级索引的
+// 等值约束时，直接按索引给出的候选主键定位文档（O(候选数)），否则回退到全集合扫描。
+// 无论是否走索引，都会再用 matcher 复核，保证多条件过滤的正确性。
+func (c *Collection) scanMatchingFilter(filter bson.M, matcher *query.Matcher, limit int) ([]bson.M, [][]byte, error) {
+	candidateKeys, ok := c.engine.indexes.lookup(c.namespace, filter)
+	if !ok {
+		// 无可用索引：回退全集合扫描。
+		return c.scanMatching(matcher, limit)
+	}
+
+	docs := make([]bson.M, 0, len(candidateKeys))
+	keys := make([][]byte, 0, len(candidateKeys))
+	for _, key := range candidateKeys {
+		raw, err := c.engine.store.Get(key)
+		if err != nil {
+			// 候选主键可能因并发删除而失效，跳过即可。
+			continue
+		}
+		var doc bson.M
+		if err := bson.Unmarshal(raw, &doc); err != nil {
+			return nil, nil, errs.Wrap(err, errs.CodeInternalError, "文档反序列化失败")
+		}
+		// 复核完整过滤条件（索引仅命中等值部分）。
+		if !matcher.Match(doc) {
+			continue
+		}
+		docs = append(docs, doc)
+		k := make([]byte, len(key))
+		copy(k, key)
+		keys = append(keys, k)
+		if limit > 0 && len(docs) >= limit {
+			break
+		}
 	}
 	return docs, keys, nil
 }

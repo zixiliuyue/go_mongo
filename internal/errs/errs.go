@@ -32,6 +32,16 @@ const (
 	CodeFailedToParse Code = 9
 	// CodeTypeMismatch 表示类型不匹配。
 	CodeTypeMismatch Code = 14
+	// CodeCursorNotFound 表示游标不存在或已耗尽。
+	CodeCursorNotFound Code = 43
+	// CodeAuthenticationFailed 表示认证失败（口令错误、协议违规等）。
+	CodeAuthenticationFailed Code = 18
+	// CodeUserNotFound 表示用户不存在。
+	CodeUserNotFound Code = 11
+	// CodeUserAlreadyExists 表示用户已存在。
+	CodeUserAlreadyExists Code = 51003
+	// CodeUnauthorized 表示未授权（未认证或权限不足）。
+	CodeUnauthorized Code = 13
 )
 
 // Error 是系统统一的错误类型，携带错误码、消息与被包装的底层错误。

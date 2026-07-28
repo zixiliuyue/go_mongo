@@ -6,6 +6,11 @@ server:
   host: 127.0.0.1        # 监听地址；生产环境可设为 0.0.0.0
   port: 27017            # 监听端口，与 MongoDB 默认端口一致
   max_connections: 1000  # 最大并发连接数，超过后拒绝新连接以保护服务
+  # monitor_addr: ":8080" # 可选：HTTP 监控端点（/healthz + /metrics），为空则不启用
+  # TLS 加密传输配置（可选，启用后传输数据全程加密）
+  # tls_enable: false    # 设为 true 启用 TLS
+  # tls_cert_file: ""    # TLS 证书路径（PEM 格式）
+  # tls_key_file: ""     # TLS 私钥路径（PEM 格式）
 
 # 存储引擎配置
 storage:

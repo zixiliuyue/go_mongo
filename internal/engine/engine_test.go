@@ -3,9 +3,11 @@ package engine
 import (
 	"testing"
 
-	"github.com/gomongo/godb/internal/storage"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+
+	"github.com/gomongo/godb/internal/errs"
+	"github.com/gomongo/godb/internal/storage"
 )
 
 // newTestCollection 创建一个基于临时目录的引擎集合，供测试使用。
@@ -46,6 +48,19 @@ func TestInsertDuplicateID(t *testing.T) {
 	c.InsertOne(bson.M{"_id": "fixed", "v": 1})
 	if _, err := c.InsertOne(bson.M{"_id": "fixed", "v": 2}); err == nil {
 		t.Error("期望重复 _id 报错")
+	}
+}
+
+// TestInsertDuplicateIDCode 验证重复 _id 返回 CodeDuplicateKey 错误码。
+func TestInsertDuplicateIDCode(t *testing.T) {
+	c := newTestCollection(t)
+	c.InsertOne(bson.M{"_id": "dup", "v": 1})
+	_, err := c.InsertOne(bson.M{"_id": "dup", "v": 2})
+	if err == nil {
+		t.Fatal("期望重复 _id 报错")
+	}
+	if errs.CodeOf(err) != errs.CodeDuplicateKey {
+		t.Errorf("期望错误码 CodeDuplicateKey, 实际 %d", errs.CodeOf(err))
 	}
 }
 

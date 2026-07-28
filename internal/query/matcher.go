@@ -15,8 +15,9 @@ package query
 import (
 	"regexp"
 
-	"github.com/gomongo/godb/internal/errs"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+
+	"github.com/gomongo/godb/internal/errs"
 )
 
 // Matcher 是编译后的查询条件，可对任意文档执行匹配。
