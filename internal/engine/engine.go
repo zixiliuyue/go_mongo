@@ -43,6 +43,8 @@ type Store interface {
 	Delete(key []byte) error
 	// Scan 遍历所有有效键值对，对每一项调用 fn；fn 返回 error 时中止遍历。
 	Scan(fn func(kv storage.KeyValue) error) error
+	// Sync 强制刷盘（含 WAL checkpoint），用于 writeConcern{j:true} 的持久化保证。
+	Sync() error
 }
 
 // Engine 是数据库引擎实例，持有底层存储与指标收集器。
@@ -94,6 +96,12 @@ func (e *Engine) Collection(namespace string) *Collection {
 // Metrics 返回引擎的指标收集器，便于外部读取快照。
 func (e *Engine) Metrics() *metrics.Metrics {
 	return e.metrics
+}
+
+// SyncJournal 强制刷盘底层存储（含 WAL checkpoint），用于满足 writeConcern{j:true}
+// 的持久化保证：调用返回后，此前的写入已确保落盘。
+func (e *Engine) SyncJournal() error {
+	return e.store.Sync()
 }
 
 // Collection 表示单个集合，提供 CRUD 操作。

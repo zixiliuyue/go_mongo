@@ -69,7 +69,44 @@ func (s *Server) handleInsert(ctx *commandContext) bson.D {
 		}
 		inserted++
 	}
+	// 满足 writeConcern{j:true} 的持久化保证：确认前强制刷盘。
+	if err := s.applyJournalConcern(ctx); err != nil {
+		return errorResponse(err)
+	}
 	return bson.D{{Key: "n", Value: int32(inserted)}, {Key: "ok", Value: 1.0}}
+}
+
+// journalRequested 判定命令的 writeConcern 是否要求 journaling（j:true）。
+func journalRequested(cmd bson.D) bool {
+	wc, ok := toBSONM(lookup(cmd, "writeConcern"))
+	if !ok {
+		return false
+	}
+	j, ok := wc["j"]
+	if !ok {
+		return false
+	}
+	switch v := j.(type) {
+	case bool:
+		return v
+	case int32:
+		return v != 0
+	case int64:
+		return v != 0
+	case float64:
+		return v != 0
+	default:
+		return false
+	}
+}
+
+// applyJournalConcern 在命令请求 writeConcern{j:true} 时强制刷盘，
+// 提供“确认即已落盘”的 journaling 持久化保证。未请求时为无操作。
+func (s *Server) applyJournalConcern(ctx *commandContext) error {
+	if !journalRequested(ctx.command) {
+		return nil
+	}
+	return ctx.engine.SyncJournal()
 }
 
 // insertResultWithError 在部分插入成功后携带写错误信息返回。
@@ -296,6 +333,9 @@ func (s *Server) handleUpdate(ctx *commandContext) bson.D {
 		}
 		total += n
 	}
+	if err := s.applyJournalConcern(ctx); err != nil {
+		return errorResponse(err)
+	}
 	return bson.D{
 		{Key: "n", Value: int32(total)},
 		{Key: "nModified", Value: int32(total)},
@@ -335,6 +375,9 @@ func (s *Server) handleDelete(ctx *commandContext) bson.D {
 			return errorResponse(err)
 		}
 		total += n
+	}
+	if err := s.applyJournalConcern(ctx); err != nil {
+		return errorResponse(err)
 	}
 	return bson.D{{Key: "n", Value: int32(total)}, {Key: "ok", Value: 1.0}}
 }

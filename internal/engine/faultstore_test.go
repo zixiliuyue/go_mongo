@@ -41,3 +41,5 @@ func (f *faultStore) Scan(fn func(kv storage.KeyValue) error) error {
 	}
 	return f.inner.Scan(fn)
 }
+
+func (f *faultStore) Sync() error { return f.inner.Sync() }

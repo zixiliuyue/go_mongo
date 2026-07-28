@@ -27,14 +27,14 @@ import (
 
 // WAL 记录头部布局（定长 21 字节）。
 const (
-	walHeaderSize    = 21
-	walCRCOff        = 0
-	walLSNOff        = 4
-	walOpOff         = 12
-	walKeySizeOff    = 13
-	walValueSizeOff  = 17
-	walOpPut    byte = 0
-	walOpDelete byte = 1
+	walHeaderSize        = 21
+	walCRCOff            = 0
+	walLSNOff            = 4
+	walOpOff             = 12
+	walKeySizeOff        = 13
+	walValueSizeOff      = 17
+	walOpPut        byte = 0
+	walOpDelete     byte = 1
 )
 
 // walFileName 是 WAL 段文件名。
@@ -112,7 +112,8 @@ func (w *WAL) replay() ([]walEntry, error) {
 	}
 	defer f.Close()
 
-	var entries []walEntry
+	// entries 数量在重放前未知（流式读取），初始容量给一个经验值以减少扩容。
+	entries := make([]walEntry, 0, 16)
 	var offset int64
 	head := make([]byte, walHeaderSize)
 	for {
