@@ -29,20 +29,44 @@ const (
 // QueryPlan 描述一次查询的执行计划与执行统计，供 explain 命令组装响应。
 type QueryPlan struct {
 	Stage        string     // 执行阶段：COLLSCAN / IXSCAN
+	PlanKind     string     // 命中方式：EQ / IN / RANGE / SORT（仅 IXSCAN 有效）
 	IndexName    string     // 命中的索引名（仅 IXSCAN 有效）
 	IndexKeys    []IndexKey // 命中的索引字段定义（仅 IXSCAN 有效）
 	KeysExamined int        // 索引候选主键数（IXSCAN 命中桶内的 key 数量）
 	DocsExamined int        // 实际读取并复核的文档数
 	NReturned    int        // 通过过滤条件后返回的文档数
+	SortInMemory bool       // 是否需要内存排序（false 表示 sort 由索引顺序满足，免排序）
 	ExecMicros   int64      // 执行耗时（微秒）
+}
+
+// planKindName 将内部 planKind 映射为 explain 展示用的可读名称。
+func planKindName(k planKind) string {
+	switch k {
+	case planEquality:
+		return "EQ"
+	case planIn:
+		return "IN"
+	case planRange:
+		return "RANGE"
+	case planSort:
+		return "SORT"
+	default:
+		return ""
+	}
 }
 
 // Explain 分析给定过滤条件的查询执行计划，返回 QueryPlan。
 //
-// 它复用与 Find 相同的索引选择逻辑：优先尝试命中等值二级索引，
-// 命中则为 IXSCAN 并统计候选主键数；否则为 COLLSCAN 全表扫描。
+// 它复用与 Find 相同的索引选择逻辑（索引选择器）：命中等值/$in/范围/sort 索引则为
+// IXSCAN 并统计候选主键数；否则为 COLLSCAN 全表扫描。
 // 无论走哪条路径，都会以 matcher 复核过滤条件以得到准确的 nReturned。
 func (c *Collection) Explain(filter bson.M) (*QueryPlan, error) {
+	return c.ExplainWithSort(filter, nil)
+}
+
+// ExplainWithSort 在 Explain 基础上考虑排序：当排序键可由索引顺序满足时，
+// 报告 SortInMemory=false（免排序）。
+func (c *Collection) ExplainWithSort(filter bson.M, sortFields []SortField) (*QueryPlan, error) {
 	start := time.Now()
 	c.engine.metrics.IncOp(metrics.OpFind)
 
@@ -52,14 +76,19 @@ func (c *Collection) Explain(filter bson.M) (*QueryPlan, error) {
 		return nil, err
 	}
 
-	plan := &QueryPlan{}
-	candidateKeys, idxName, idxKeys, hit := c.engine.indexes.lookupPlan(c.namespace, filter)
-	if hit {
+	plan := &QueryPlan{SortInMemory: len(sortFields) > 0}
+	sel := c.engine.indexes.selectPlan(c.namespace, filter, sortFields)
+	if sel.kind != planNone {
 		plan.Stage = StageIXScan
-		plan.IndexName = idxName
-		plan.IndexKeys = idxKeys
-		plan.KeysExamined = len(candidateKeys)
-		if err := c.explainIXScan(candidateKeys, matcher, plan); err != nil {
+		plan.PlanKind = planKindName(sel.kind)
+		plan.IndexName = sel.indexName
+		plan.IndexKeys = sel.indexKeys
+		plan.KeysExamined = len(sel.keys)
+		// 若索引顺序满足排序，则无需内存排序。
+		if sel.ordered && sortSatisfiedByIndex(sortFields, sel.indexKeys) {
+			plan.SortInMemory = false
+		}
+		if err := c.explainIXScan(sel.keys, matcher, plan); err != nil {
 			c.engine.metrics.IncError()
 			return nil, err
 		}

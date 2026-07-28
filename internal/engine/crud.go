@@ -185,13 +185,16 @@ func (c *Collection) FindWith(opts FindOptions) ([]bson.M, error) {
 	if len(opts.Sort) > 0 || opts.Skip > 0 {
 		scanLimit = 0
 	}
-	docs, _, err := c.scanMatchingFilter(opts.Filter, matcher, scanLimit)
+	docs, ordered, err := c.scanForFind(opts.Filter, matcher, opts.Sort, scanLimit)
 	if err != nil {
 		c.engine.metrics.IncError()
 		return nil, err
 	}
 
-	sortDocuments(docs, opts.Sort)
+	// sort 免排序：索引顺序已满足请求排序时跳过内存排序；否则回退稳定排序。
+	if !ordered {
+		sortDocuments(docs, opts.Sort)
+	}
 	docs = applySkipLimit(docs, opts.Skip, opts.Limit)
 
 	// 投影：逐个文档裁剪字段。

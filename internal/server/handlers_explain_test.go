@@ -153,3 +153,84 @@ func TestExplainBadArguments(t *testing.T) {
 		t.Error("期望不支持的内层命令报错")
 	}
 }
+
+// explainWithVerbosity 以指定 verbosity 对 c 集合的 city=bj 查询下发 explain。
+func explainWithVerbosity(s *Server, verbosity string) bson.D {
+	return s.DispatchCommand(bson.D{
+		{Key: "explain", Value: bson.D{
+			{Key: "find", Value: "c"},
+			{Key: "filter", Value: bson.D{{Key: "city", Value: "bj"}}},
+		}},
+		{Key: "verbosity", Value: verbosity},
+		{Key: "$db", Value: "t"},
+	})
+}
+
+// TestExplainVerbosityQueryPlanner 验证 queryPlanner 模式仅返回 queryPlanner，无 executionStats。
+func TestExplainVerbosityQueryPlanner(t *testing.T) {
+	s := newTestServer(t)
+	seedExplainDocs(s)
+	resp := explainWithVerbosity(s, "queryPlanner")
+	if respValue(resp, "queryPlanner") == nil {
+		t.Error("queryPlanner 模式应包含 queryPlanner")
+	}
+	if respValue(resp, "executionStats") != nil {
+		t.Error("queryPlanner 模式不应包含 executionStats")
+	}
+	if respValue(resp, "allPlansExecution") != nil {
+		t.Error("queryPlanner 模式不应包含 allPlansExecution")
+	}
+}
+
+// TestExplainVerbosityExecutionStats 验证 executionStats 模式包含统计但无 allPlansExecution。
+func TestExplainVerbosityExecutionStats(t *testing.T) {
+	s := newTestServer(t)
+	seedExplainDocs(s)
+	resp := explainWithVerbosity(s, "executionStats")
+	if respValue(resp, "executionStats") == nil {
+		t.Error("executionStats 模式应包含 executionStats")
+	}
+	if respValue(resp, "allPlansExecution") != nil {
+		t.Error("executionStats 模式不应包含 allPlansExecution")
+	}
+}
+
+// TestExplainVerbosityAllPlans 验证 allPlansExecution 模式返回全部三段。
+func TestExplainVerbosityAllPlans(t *testing.T) {
+	s := newTestServer(t)
+	seedExplainDocs(s)
+	resp := explainWithVerbosity(s, "allPlansExecution")
+	if respValue(resp, "queryPlanner") == nil || respValue(resp, "executionStats") == nil {
+		t.Error("allPlansExecution 模式应包含 queryPlanner 与 executionStats")
+	}
+	if respValue(resp, "allPlansExecution") == nil {
+		t.Error("allPlansExecution 模式应包含 allPlansExecution")
+	}
+}
+
+// TestExplainSortInMemory 验证带 sort 的 explain 在命中索引时报告 sortInMemory=false。
+func TestExplainSortInMemory(t *testing.T) {
+	s := newTestServer(t)
+	seedExplainDocs(s)
+	// 为 age 建索引。
+	s.DispatchCommand(bson.D{
+		{Key: "createIndexes", Value: "c"}, {Key: "$db", Value: "t"},
+		{Key: "indexes", Value: bson.A{bson.D{
+			{Key: "key", Value: bson.D{{Key: "age", Value: 1}}},
+			{Key: "name", Value: "age_1"},
+		}}},
+	})
+	// 无过滤 + 按 age 排序，应命中索引顺序（免排序）。
+	resp := s.DispatchCommand(bson.D{
+		{Key: "explain", Value: bson.D{
+			{Key: "find", Value: "c"},
+			{Key: "filter", Value: bson.D{}},
+			{Key: "sort", Value: bson.D{{Key: "age", Value: 1}}},
+		}},
+		{Key: "$db", Value: "t"},
+	})
+	qp, _ := respValue(resp, "queryPlanner").(bson.D)
+	if sim, _ := respValue(qp, "sortInMemory").(bool); sim {
+		t.Error("命中索引顺序时 sortInMemory 应为 false")
+	}
+}

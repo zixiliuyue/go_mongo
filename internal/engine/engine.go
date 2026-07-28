@@ -233,18 +233,20 @@ func (c *Collection) scanMatching(matcher *query.Matcher, limit int) ([]bson.M, 
 }
 
 // scanMatchingFilter 是带索引优化的匹配扫描：当过滤条件可命中某个二级索引的
-// 等值约束时，直接按索引给出的候选主键定位文档（O(候选数)），否则回退到全集合扫描。
-// 无论是否走索引，都会再用 matcher 复核，保证多条件过滤的正确性。
-func (c *Collection) scanMatchingFilter(filter bson.M, matcher *query.Matcher, limit int) ([]bson.M, [][]byte, error) {
-	candidateKeys, ok := c.engine.indexes.lookup(c.namespace, filter)
-	if !ok {
+// 等值/$in/范围约束时，直接按索引给出的候选主键定位文档（O(候选数)），
+// 否则回退到全集合扫描。无论是否走索引，都会再用 matcher 复核，保证多条件过滤的正确性。
+// 当 sortFields 非空且索引匹配时，候选主键已按索引顺序排列，可避免后续排序。
+func (c *Collection) scanMatchingFilter(filter bson.M, matcher *query.Matcher, limit int, sortFields ...SortField) ([]bson.M, [][]byte, error) {
+	// 使用索引选择器（含 sort 匹配）。
+	plan := c.engine.indexes.selectPlan(c.namespace, filter, sortFields)
+	if plan.kind == planNone {
 		// 无可用索引：回退全集合扫描。
 		return c.scanMatching(matcher, limit)
 	}
 
-	docs := make([]bson.M, 0, len(candidateKeys))
-	keys := make([][]byte, 0, len(candidateKeys))
-	for _, key := range candidateKeys {
+	docs := make([]bson.M, 0, len(plan.keys))
+	keys := make([][]byte, 0, len(plan.keys))
+	for _, key := range plan.keys {
 		raw, err := c.engine.store.Get(key)
 		if err != nil {
 			// 候选主键可能因并发删除而失效，跳过即可。
@@ -254,7 +256,7 @@ func (c *Collection) scanMatchingFilter(filter bson.M, matcher *query.Matcher, l
 		if err := bson.Unmarshal(raw, &doc); err != nil {
 			return nil, nil, errs.Wrap(err, errs.CodeInternalError, "文档反序列化失败")
 		}
-		// 复核完整过滤条件（索引仅命中等值部分）。
+		// 复核完整过滤条件（索引仅命中等值/范围部分）。
 		if !matcher.Match(doc) {
 			continue
 		}
@@ -267,6 +269,45 @@ func (c *Collection) scanMatchingFilter(filter bson.M, matcher *query.Matcher, l
 		}
 	}
 	return docs, keys, nil
+}
+
+// scanForFind 供 FindWith 使用：执行索引选择并返回候选文档，同时报告结果是否
+// 已按请求的排序键有序（ordered=true 时调用方可跳过内存排序，实现 sort 免排序）。
+func (c *Collection) scanForFind(filter bson.M, matcher *query.Matcher, sortFields []SortField, limit int) ([]bson.M, bool, error) {
+	plan := c.engine.indexes.selectPlan(c.namespace, filter, sortFields)
+	if plan.kind == planNone {
+		docs, _, err := c.scanMatching(matcher, limit)
+		return docs, false, err
+	}
+
+	// 判定索引给出的顺序是否恰好满足请求排序：单字段排序且方向与索引一致。
+	ordered := plan.ordered && sortSatisfiedByIndex(sortFields, plan.indexKeys)
+
+	docs := make([]bson.M, 0, len(plan.keys))
+	for _, key := range plan.keys {
+		raw, err := c.engine.store.Get(key)
+		if err != nil {
+			continue
+		}
+		var doc bson.M
+		if err := bson.Unmarshal(raw, &doc); err != nil {
+			return nil, false, errs.Wrap(err, errs.CodeInternalError, "文档反序列化失败")
+		}
+		if !matcher.Match(doc) {
+			continue
+		}
+		docs = append(docs, doc)
+	}
+	return docs, ordered, nil
+}
+
+// sortSatisfiedByIndex 判断请求的排序键是否能由该索引的顺序直接满足。
+// 仅支持单字段排序且字段与索引首字段一致（方向由 plan.ordered 已校验）。
+func sortSatisfiedByIndex(sortFields []SortField, indexKeys []IndexKey) bool {
+	if len(sortFields) != 1 || len(indexKeys) == 0 {
+		return false
+	}
+	return sortFields[0].Field == indexKeys[0].Field
 }
 
 // compileFilter 将 bson.M 过滤条件编译为查询匹配器。

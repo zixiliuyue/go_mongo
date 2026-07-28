@@ -31,16 +31,30 @@ type IndexKey struct {
 }
 
 // index 是单个二级索引的内存结构。
+//
+// 数据结构双写：
+//   - buckets：编码值 -> 主键集合的哈希映射，用于等值命中 O(1) 定位；
+//   - sorted：仅单字段索引维护的有序条目列表，用于范围查询 O(log n) 与 sort 免排序。
 type index struct {
 	name        string              // 索引名
 	keys        []IndexKey          // 索引字段（有序，复合索引按此顺序取值编码）
 	buckets     map[string][]string // 编码后的字段值 -> 文档存储 key（字符串形式）集合
+	sorted      *sortedEntries      // 单字段索引的有序条目列表；复合索引为 nil
 	expireAfter int                 // TTL 过期秒数；>0 表示这是一个 TTL 索引（仅单字段有效）
 }
 
-// newIndex 创建一个空索引。
+// newIndex 创建一个空索引。单字段索引同时初始化有序条目列表。
 func newIndex(name string, keys []IndexKey) *index {
-	return &index{name: name, keys: keys, buckets: make(map[string][]string)}
+	idx := &index{name: name, keys: keys, buckets: make(map[string][]string)}
+	if len(keys) == 1 {
+		idx.sorted = newSortedEntries(keys[0].Field)
+	}
+	return idx
+}
+
+// isSingleField 判断是否为单字段索引（具备有序结构，支持范围与 sort 优化）。
+func (idx *index) isSingleField() bool {
+	return idx.sorted != nil
 }
 
 // encodeValues 将文档在索引字段上的取值编码为可比较的 bucket 键。
@@ -61,16 +75,21 @@ func (idx *index) encodeValues(doc bson.M) (string, bool) {
 	return string(raw), true
 }
 
-// add 将文档主键加入索引。
+// add 将文档主键加入索引。单字段索引同时维护有序条目列表。
 func (idx *index) add(doc bson.M, docKey string) {
 	vk, ok := idx.encodeValues(doc)
 	if !ok {
 		return
 	}
 	idx.buckets[vk] = append(idx.buckets[vk], docKey)
+	if idx.isSingleField() {
+		if v, found := resolvePath(doc, idx.keys[0].Field); found {
+			idx.sorted.insert(v, docKey)
+		}
+	}
 }
 
-// remove 将文档主键从索引对应桶中移除。
+// remove 将文档主键从索引对应桶中移除。单字段索引同时维护有序条目列表。
 func (idx *index) remove(doc bson.M, docKey string) {
 	vk, ok := idx.encodeValues(doc)
 	if !ok {
@@ -87,6 +106,11 @@ func (idx *index) remove(doc bson.M, docKey string) {
 		delete(idx.buckets, vk)
 	} else {
 		idx.buckets[vk] = bucket
+	}
+	if idx.isSingleField() {
+		if v, found := resolvePath(doc, idx.keys[0].Field); found {
+			idx.sorted.remove(v, docKey)
+		}
 	}
 }
 
@@ -202,50 +226,6 @@ func (m *indexManager) onUpdate(ns string, oldDoc, newDoc bson.M, docKey string)
 		idx.remove(oldDoc, docKey)
 		idx.add(newDoc, docKey)
 	}
-}
-
-// lookup 尝试用某个索引加速给定过滤条件，返回候选文档存储 key 列表。
-// 命中条件：存在一个索引，其全部字段都在 filter 中有“等值”约束。
-// 返回 ok=false 表示无可用索引，调用方应回退到全集合扫描。
-func (m *indexManager) lookup(ns string, filter bson.M) ([][]byte, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	keys, _, _, ok := m.selectIndex(ns, filter)
-	return keys, ok
-}
-
-// lookupPlan 与 lookup 语义一致，但额外返回命中的索引名与索引字段定义，
-// 供 explain 命令展示查询计划（winningPlan）使用。
-func (m *indexManager) lookupPlan(ns string, filter bson.M) ([][]byte, string, []IndexKey, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.selectIndex(ns, filter)
-}
-
-// selectIndex 在持有读锁的前提下为过滤条件选择可命中的索引。
-// 返回：候选文档 key、命中的索引名、索引字段定义、是否命中。
-// 选择顺序：先尝试等值索引（最精确、候选集最小），再尝试单字段范围索引。
-// 抽出该辅助方法避免 lookup 与 lookupPlan 各自重复取锁造成的嵌套加锁。
-func (m *indexManager) selectIndex(ns string, filter bson.M) ([][]byte, string, []IndexKey, bool) {
-	nsIdx := m.byNS[ns]
-	if len(nsIdx) == 0 || len(filter) == 0 {
-		return nil, "", nil, false
-	}
-
-	// 优先等值命中。
-	for _, idx := range nsIdx {
-		if vk, ok := buildLookupKey(idx, filter); ok {
-			bucket := idx.buckets[vk]
-			keys := make([][]byte, 0, len(bucket))
-			for _, k := range bucket {
-				keys = append(keys, []byte(k))
-			}
-			return keys, idx.name, idx.keys, true
-		}
-	}
-
-	// 其次范围命中（单字段索引 + 纯范围操作符）。
-	return m.rangeLookup(ns, filter)
 }
 
 // buildLookupKey 检查 filter 是否为该索引全部字段提供了等值约束，

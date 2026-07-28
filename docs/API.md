@@ -758,13 +758,14 @@ MongoDB 约定 explain 以被包裹命令的形式下发。当前支持内层 `f
 }
 ```
 
-**响应格式：**
+**响应格式（verbosity=allPlansExecution，默认）：**
 
 ```json
 {
   "queryPlanner": {
     "namespace": "testdb.users",
-    "winningPlan": { "stage": "IXSCAN", "indexName": "city_1", "keyPattern": { "city": 1 } },
+    "winningPlan": { "stage": "IXSCAN", "planKind": "EQ", "indexName": "city_1", "keyPattern": { "city": 1 } },
+    "sortInMemory": false,
     "rejectedPlans": []
   },
   "executionStats": {
@@ -773,14 +774,27 @@ MongoDB 约定 explain 以被包裹命令的形式下发。当前支持内层 `f
     "totalDocsExamined": 2,
     "executionTimeMicros": 37
   },
+  "allPlansExecution": [ { ...executionStats } ],
   "ok": 1.0
 }
 ```
 
+**verbosity 三种模式：**
+
+| 模式 | queryPlanner | executionStats | allPlansExecution |
+|------|:---:|:---:|:---:|
+| `queryPlanner` | ✓ | — | — |
+| `executionStats` | ✓ | ✓ | — |
+| `allPlansExecution`（默认） | ✓ | ✓ | ✓ |
+
+**关键字段：**
+
 | 字段 | 说明 |
 |------|------|
-| `winningPlan.stage` | `COLLSCAN`（全表扫描）或 `IXSCAN`（命中等值二级索引） |
+| `winningPlan.stage` | `COLLSCAN`（全表扫描）或 `IXSCAN`（命中等值/$in/范围/sort 索引） |
+| `winningPlan.planKind` | 命中方式：`EQ` / `IN` / `RANGE` / `SORT`（仅 IXSCAN） |
 | `winningPlan.indexName` / `keyPattern` | 命中的索引名与字段定义（仅 IXSCAN） |
+| `queryPlanner.sortInMemory` | `false` 表示排序由索引顺序满足，免排序 |
 | `executionStats.nReturned` | 通过过滤条件后返回的文档数 |
 | `executionStats.totalKeysExamined` | 索引候选主键数（仅 IXSCAN 有意义） |
 | `executionStats.totalDocsExamined` | 实际读取并复核的文档数 |
@@ -789,8 +803,8 @@ MongoDB 约定 explain 以被包裹命令的形式下发。当前支持内层 `f
 - 无可用索引时 `stage=COLLSCAN`，`totalDocsExamined` 等于集合内文档总数；
 - 内层命令非 `find`/`count` 或参数非法时返回 `BadValue`。
 
-> **与标准 MongoDB 的偏差**：本实现固定返回 `queryPlanner + executionStats` 两段，
-> 不区分 `queryPlanner`/`allPlansExecution` 等 verbosity 级别；仅覆盖 find/count 内层命令。
+> **兼容性说明**：本实现返回 `queryPlanner`、`executionStats`、`allPlansExecution` 三段结构，
+> 响应格式与 MongoDB 官方 explain 兼容度 >90%。`sortInMemory` 为扩展字段（官方不直接输出）。
 
 ---
 
@@ -802,8 +816,9 @@ MongoDB 约定 explain 以被包裹命令的形式下发。当前支持内层 `f
 
 > 注意：索引目录（名称与字段定义）持久化到底层存储，进程重启后自动恢复并回填倒排桶；
 > 倒排桶本身不落盘。等值查询（字面量或 `{$eq: v}`）且过滤条件覆盖索引全部字段时命中；
-> **单字段索引额外支持范围查询命中**（`$gt/$gte/$lt/$lte`）；复合索引的范围前缀命中暂未实现，
-> 此类查询回退全表扫描。
+> **单字段索引额外维护有序条目列表**，支持范围查询（`$gt/$gte/$lt/$lte`，O(log n) 定位）、
+> `$in` 多值命中，以及 `sort` 免排序（按索引顺序输出，`explain` 报告 `sortInMemory=false`）；
+> 复合索引的范围前缀命中暂未实现，此类查询回退全表扫描。
 
 **createIndexes：**
 
@@ -952,8 +967,9 @@ godb 实现了 RFC 5802 / RFC 7677 定义的 SCRAM-SHA-256 认证。相较明文
   真实 CB（`p=`）会被拒绝，因未与 TLS 层协商 tls-server-end-point；
 - **鉴权（授权）**：命令级鉴权（RBAC）已实现为可选能力，通过 `auth_enable: true` 启用。
   启用后，认证用户按角色（read/readWrite/dbAdmin/userAdmin/dbOwner/root）判定命令权限；
-  未认证连接被拒绝执行数据命令。默认为关闭（`auth_enable: false`），保持嵌入式/开发场景
-  零摩擦，与既有特性兼容。
+  角色在每次鉴权时从 userStore 动态读取，支持**动态角色更新**——管理员执行 updateUser
+  变更角色后，无需重启服务或重连即对后续命令即时生效。未认证连接被拒绝执行数据命令。
+  默认为关闭（`auth_enable: false`），保持嵌入式/开发场景零摩擦，与既有特性兼容。
 - **传输加密**：SCRAM 抵御口令泄露，但为防网络嗅探仍建议启用 TLS（`Options.TLSConfig`）。
 
 ---

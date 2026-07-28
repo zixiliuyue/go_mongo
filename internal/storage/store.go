@@ -40,6 +40,8 @@ type Store struct {
 	activeID     int              // 活动文件编号
 	activeOffset int64            // 活动文件当前写偏移
 	readers      map[int]*os.File // 已打开的只读文件句柄缓存（含活动文件）
+
+	wal *WAL // 预写日志；nil 表示未启用 WAL
 }
 
 // Options 是打开存储引擎的可选参数。
@@ -47,6 +49,7 @@ type Options struct {
 	Dir         string // 数据目录
 	MaxFileSize int64  // 单文件大小上限（字节），<=0 时使用默认值
 	SyncOnWrite bool   // 是否同步刷盘
+	EnableWAL   bool   // 是否启用预写日志（WAL），提供更强的崩溃恢复保证
 }
 
 const defaultMaxFileSize = 128 << 20 // 默认单文件上限 128MB
@@ -80,7 +83,48 @@ func Open(opts Options) (*Store, error) {
 	if err := s.openActiveFile(); err != nil {
 		return nil, err
 	}
+	// 启用 WAL 时：打开 WAL 段并做崩溃恢复（重放数据文件后补齐 WAL 中遗漏的记录）。
+	if opts.EnableWAL {
+		if err := s.initWAL(); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
+}
+
+// initWAL 打开 WAL 段，重放其中的记录以补齐数据文件可能遗漏的写入，
+// 随后做一次 checkpoint：将恢复出的记录确保落入数据文件并截断 WAL。
+//
+// 恢复语义：数据文件重放已重建 keydir；WAL 中 LSN 更“新”的记录（数据文件未落盘的）
+// 会通过 appendRecord 补写到数据文件，从而实现“已写 WAL 即不丢失”的崩溃恢复保证。
+func (s *Store) initWAL() error {
+	wal, err := openWAL(s.dir)
+	if err != nil {
+		return err
+	}
+	s.wal = wal
+
+	entries, err := wal.replay()
+	if err != nil {
+		return err
+	}
+	// 补齐：将 WAL 记录重新应用到数据文件与 keydir。
+	// 数据文件重放已恢复大部分记录，这里对 WAL 中的记录再应用一次即可保证不丢失；
+	// 由于键值以“最后写入者胜出”覆盖，重复应用是幂等安全的。
+	recovered := 0
+	for _, e := range entries {
+		if err := s.appendRecord(e.key, e.value, e.tombstone); err != nil {
+			return err
+		}
+		recovered++
+	}
+	// 恢复完成后，数据文件已包含全部 WAL 记录，刷盘并 checkpoint 截断 WAL。
+	if recovered > 0 {
+		if err := s.activeFile.Sync(); err != nil {
+			return errs.Wrap(err, errs.CodeInternalError, "WAL 恢复后数据文件刷盘失败")
+		}
+	}
+	return s.wal.checkpoint()
 }
 
 // dataFileName 返回指定编号数据文件的完整路径。
@@ -193,9 +237,13 @@ func (s *Store) openActiveFile() error {
 }
 
 // Put 写入一个键值对。写入以追加方式落盘并更新内存索引。
+// 启用 WAL 时先写 WAL 再写数据文件，保证崩溃可恢复。
 func (s *Store) Put(key, value []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.logWAL(false, key, value); err != nil {
+		return err
+	}
 	return s.appendRecord(key, value, false)
 }
 
@@ -207,7 +255,25 @@ func (s *Store) Delete(key []byte) error {
 	if _, ok := s.keydir[string(key)]; !ok {
 		return nil // 不存在则视为删除成功（幂等）
 	}
+	if err := s.logWAL(true, key, nil); err != nil {
+		return err
+	}
 	return s.appendRecord(key, nil, true)
+}
+
+// logWAL 在启用 WAL 时向日志追加一条记录。syncOnWrite 为 true 时同步刷盘 WAL，
+// 以提供 journaling 级别的持久化保证（记录先于数据文件持久化）。
+func (s *Store) logWAL(tombstone bool, key, value []byte) error {
+	if s.wal == nil {
+		return nil
+	}
+	if _, err := s.wal.append(tombstone, key, value); err != nil {
+		return err
+	}
+	if s.syncOnWrite {
+		return s.wal.sync()
+	}
+	return nil
 }
 
 // appendRecord 是写入的内部实现，调用前必须持有写锁。
@@ -336,7 +402,8 @@ func (s *Store) Len() int {
 	return len(s.keydir)
 }
 
-// Sync 强制将活动文件刷盘。
+// Sync 强制将活动文件刷盘。启用 WAL 时，数据落盘后 checkpoint 截断 WAL
+// （此时这些记录已安全落在数据文件中，无需再由 WAL 保护）。
 func (s *Store) Sync() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -346,7 +413,16 @@ func (s *Store) Sync() error {
 	if err := s.activeFile.Sync(); err != nil {
 		return errs.Wrap(err, errs.CodeInternalError, "刷盘失败")
 	}
+	if s.wal != nil {
+		return s.wal.checkpoint()
+	}
 	return nil
+}
+
+// Checkpoint 将数据文件刷盘并截断 WAL，形成一个恢复检查点。
+// 崩溃后从最近 checkpoint 之后的 WAL 记录恢复即可，避免 WAL 无限增长。
+func (s *Store) Checkpoint() error {
+	return s.Sync()
 }
 
 // Close 刷盘并关闭所有打开的文件句柄。
@@ -357,6 +433,13 @@ func (s *Store) Close() error {
 	if s.activeFile != nil {
 		// 关闭前尽力刷盘；此处的刷盘错误不影响关闭流程，仅记录到返回值语义之外。
 		_ = s.activeFile.Sync()
+	}
+	// 优雅关闭：数据已刷盘，checkpoint 截断 WAL，避免下次启动重复重放。
+	// （异常终止不会走到这里，WAL 得以保留供崩溃恢复。）
+	if s.wal != nil {
+		_ = s.wal.checkpoint()
+		_ = s.wal.close()
+		s.wal = nil
 	}
 	// 关闭所有读句柄（活动文件也在其中，避免重复关闭）。
 	closed := make(map[*os.File]bool)

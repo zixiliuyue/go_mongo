@@ -14,8 +14,6 @@
 package engine
 
 import (
-	"go.mongodb.org/mongo-driver/bson"
-
 	"github.com/gomongo/godb/internal/query"
 )
 
@@ -78,48 +76,12 @@ func (rb rangeBound) contains(v any) bool {
 	return true
 }
 
-// decodeIndexValue 将桶键（bson.Marshal(bson.D{{field, value}}) 的字节串）
-// 解码回其索引字段值，供范围比较使用。
-func decodeIndexValue(bucketKey string) (any, bool) {
-	var d bson.D
-	if err := bson.Unmarshal([]byte(bucketKey), &d); err != nil || len(d) == 0 {
-		return nil, false
-	}
-	return d[0].Value, true
-}
-
-// rangeLookup 尝试用某个单字段索引加速范围查询，返回候选文档主键与命中的索引。
-// 命中条件：存在一个单字段索引，其字段在 filter 中被“纯范围操作符”约束。
-func (m *indexManager) rangeLookup(ns string, filter bson.M) ([][]byte, string, []IndexKey, bool) {
-	nsIdx := m.byNS[ns]
-	if len(nsIdx) == 0 || len(filter) == 0 {
-		return nil, "", nil, false
-	}
-
-	for _, idx := range nsIdx {
-		if len(idx.keys) != 1 {
-			continue // 仅单字段索引支持范围命中
-		}
-		field := idx.keys[0].Field
-		rb, ok := extractRange(filter[field])
-		if !ok {
-			continue
-		}
-		keys := idx.collectRange(rb)
-		return keys, idx.name, idx.keys, true
-	}
-	return nil, "", nil, false
-}
-
-// collectRange 遍历索引桶，收集索引值落在区间内的全部文档主键。
+// collectRange 使用有序条目列表做范围扫描，返回区间内的全部文档主键（按索引升序）。
+// 复杂度：O(log n) 定位边界 + O(m) 收集（m = 区间内条目数），优于旧的全桶遍历 O(k)。
 func (idx *index) collectRange(rb rangeBound) [][]byte {
 	var keys [][]byte
-	for bucketKey, docKeys := range idx.buckets {
-		val, ok := decodeIndexValue(bucketKey)
-		if !ok || !rb.contains(val) {
-			continue
-		}
-		for _, k := range docKeys {
+	for _, e := range idx.sorted.rangeScan(rb) {
+		for _, k := range e.docKeys {
 			keys = append(keys, []byte(k))
 		}
 	}

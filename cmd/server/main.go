@@ -53,6 +53,7 @@ func run(configPath string) error {
 		Dir:         cfg.Storage.DataDir,
 		MaxFileSize: int64(cfg.Storage.MaxDatafileMB) << 20,
 		SyncOnWrite: cfg.Storage.SyncOnWrite,
+		EnableWAL:   cfg.Storage.EnableWAL,
 	})
 	if err != nil {
 		return err

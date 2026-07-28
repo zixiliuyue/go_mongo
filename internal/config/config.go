@@ -41,6 +41,7 @@ type StorageConfig struct {
 	DataDir       string `yaml:"data_dir"`        // 数据文件目录
 	MaxDatafileMB int    `yaml:"max_datafile_mb"` // 单个数据文件的最大体积（MB），超过后滚动新文件
 	SyncOnWrite   bool   `yaml:"sync_on_write"`   // 每次写入是否强制 fsync，保证持久性但降低吞吐
+	EnableWAL     bool   `yaml:"enable_wal"`      // 是否启用预写日志（WAL），提供更强的崩溃恢复保证
 }
 
 // LogConfig 描述日志输出参数。
@@ -134,6 +135,9 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("GODB_STORAGE_SYNC_ON_WRITE"); v != "" {
 		cfg.Storage.SyncOnWrite = strings.EqualFold(v, "true")
+	}
+	if v := os.Getenv("GODB_STORAGE_ENABLE_WAL"); v != "" {
+		cfg.Storage.EnableWAL = strings.EqualFold(v, "true")
 	}
 	if v := os.Getenv("GODB_LOG_LEVEL"); v != "" {
 		cfg.Log.Level = v

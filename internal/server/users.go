@@ -98,6 +98,19 @@ func (s *userStore) UpdateCredential(db, user string, cred *auth.Credential) err
 	return err
 }
 
+// UpdateRoles 更新用户角色；用户不存在时返回 CodeUserNotFound。
+// 命令级鉴权在每次校验时从 userStore 读取最新角色，因此该更新对现有连接即时生效。
+func (s *userStore) UpdateRoles(db, user string, roles []string) error {
+	if _, ok := s.GetUser(db, user); !ok {
+		return errs.Newf(errs.CodeUserNotFound, "用户不存在: %s", user)
+	}
+	_, err := s.collection(db).UpdateOne(
+		bson.M{"_id": userID(db, user)},
+		bson.M{"$set": bson.M{"roles": rolesToArray(roles)}},
+	)
+	return err
+}
+
 // SetStatus 更新账户状态（启用/禁用）。
 func (s *userStore) SetStatus(db, user string, status AccountStatus) error {
 	if _, ok := s.GetUser(db, user); !ok {

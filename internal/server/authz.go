@@ -24,11 +24,14 @@ import (
 
 // connContext 承载单个连接的认证状态。
 // 每个连接在建立时创建一份，SCRAM 握手成功后被填充为已认证身份。
+//
+// 关于角色：连接只记录认证身份（用户名 + 认证库），不缓存角色快照。
+// 鉴权时每次从 userStore 读取该用户的最新角色，从而支持“动态角色更新”——
+// 管理员执行 updateUser 变更角色后，无需重启服务或重连即可对后续命令即时生效。
 type connContext struct {
-	authed   bool     // 是否已通过认证
-	username string   // 认证通过的用户名
-	authDB   string   // 认证所属数据库
-	roles    []string // 该用户被授予的角色
+	authed   bool   // 是否已通过认证
+	username string // 认证通过的用户名
+	authDB   string // 认证所属数据库
 }
 
 // privilege 表示一类操作权限。
@@ -136,8 +139,20 @@ func (s *Server) authorize(ctx *commandContext, name string) error {
 		// 未登记权限的命令（如未知命令）放行，交由 dispatch 处理。
 		return nil
 	}
-	if !roleGrants(ctx.conn.roles, priv) {
+	// 动态角色：每次鉴权从 userStore 读取该用户最新角色，实现无需重连的实时生效。
+	roles := s.currentRoles(ctx.conn)
+	if !roleGrants(roles, priv) {
 		return errs.Newf(errs.CodeUnauthorized, "用户 %q 无权执行命令 %q", ctx.conn.username, name)
 	}
 	return nil
+}
+
+// currentRoles 从 userStore 读取连接所认证用户的最新角色列表。
+// 用户不存在（可能已被删除）时返回空角色，从而拒绝所有需要权限的命令。
+func (s *Server) currentRoles(conn *connContext) []string {
+	rec, ok := s.users.GetUser(conn.authDB, conn.username)
+	if !ok {
+		return nil
+	}
+	return rec.Roles
 }

@@ -40,9 +40,18 @@ func (s *Server) dispatchAs(cc *connContext, cmd bson.D) bson.D {
 	return s.dispatch(cc, cmd)
 }
 
-// authedConn 构造一个已认证、带指定角色的连接上下文。
-func authedConn(user, db string, roles ...string) *connContext {
-	return &connContext{authed: true, username: user, authDB: db, roles: roles}
+// authedConn 在 userStore 中创建带指定角色的用户，并返回一个已认证的连接上下文。
+// 由于角色在鉴权时从 userStore 动态读取，这里必须真正落库用户记录。
+func authedConn(t *testing.T, s *Server, user, db string, roles ...string) *connContext {
+	t.Helper()
+	cred, err := auth.NewCredential("Str0ng!pw", 4096)
+	if err != nil {
+		t.Fatalf("生成凭据失败: %v", err)
+	}
+	if err := s.users.CreateUser(db, user, cred, roles); err != nil {
+		t.Fatalf("创建用户失败: %v", err)
+	}
+	return &connContext{authed: true, username: user, authDB: db}
 }
 
 // TestAuthDisabledAllowsAll 验证鉴权关闭时（默认）所有命令放行。
@@ -89,7 +98,7 @@ func TestAuthBootstrapCreateFirstUser(t *testing.T) {
 // TestAuthReadRoleCannotWrite 验证 read 角色可读不可写。
 func TestAuthReadRoleCannotWrite(t *testing.T) {
 	s := newAuthTestServer(t)
-	reader := authedConn("reader", "t", "read")
+	reader := authedConn(t, s, "reader", "t", "read")
 
 	// 读放行。
 	if respValue(s.dispatchAs(reader, bson.D{{Key: "find", Value: "c"}, {Key: "$db", Value: "t"}}), "ok") != 1.0 {
@@ -108,7 +117,7 @@ func TestAuthReadRoleCannotWrite(t *testing.T) {
 // TestAuthReadWriteRole 验证 readWrite 角色可读可写。
 func TestAuthReadWriteRole(t *testing.T) {
 	s := newAuthTestServer(t)
-	rw := authedConn("rw", "t", "readWrite")
+	rw := authedConn(t, s, "rw", "t", "readWrite")
 	w := s.dispatchAs(rw, bson.D{
 		{Key: "insert", Value: "c"}, {Key: "$db", Value: "t"},
 		{Key: "documents", Value: bson.A{bson.D{{Key: "a", Value: 1}}}},
@@ -121,7 +130,7 @@ func TestAuthReadWriteRole(t *testing.T) {
 // TestAuthUserAdminRole 验证 userAdmin 可管理用户但不可读写数据。
 func TestAuthUserAdminRole(t *testing.T) {
 	s := newAuthTestServer(t)
-	ua := authedConn("ua", "app", "userAdmin")
+	ua := authedConn(t, s, "ua", "app", "userAdmin")
 
 	// 可管理用户（usersInfo）。
 	if respValue(s.dispatchAs(ua, bson.D{{Key: "usersInfo", Value: int32(1)}, {Key: "$db", Value: "app"}}), "ok") != 1.0 {
@@ -172,6 +181,32 @@ func TestAuthEndToEndSCRAMThenAuthorized(t *testing.T) {
 	})
 	if respValue(w, "ok") != 1.0 {
 		t.Errorf("认证后 readWrite 用户应可写: %+v", w)
+	}
+}
+
+// TestAuthDynamicRoleUpdate 验证角色变更后无需重连即时生效（动态角色）。
+func TestAuthDynamicRoleUpdate(t *testing.T) {
+	s := newAuthTestServer(t)
+	// 初始为 read 角色，落库并建立已认证连接。
+	conn := authedConn(t, s, "bob", "app", "read")
+
+	// 初始：read 不可写。
+	insert := bson.D{
+		{Key: "insert", Value: "c"}, {Key: "$db", Value: "app"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "a", Value: 1}}}},
+	}
+	if respValue(s.dispatchAs(conn, insert), "ok") != 0.0 {
+		t.Fatal("read 角色初始不应可写")
+	}
+
+	// 管理员将角色升级为 readWrite（直接更新 userStore，模拟 updateUser 效果）。
+	if err := s.users.UpdateRoles("app", "bob", []string{"readWrite"}); err != nil {
+		t.Fatalf("更新角色失败: %v", err)
+	}
+
+	// 同一连接（未重连）应立即获得写权限。
+	if respValue(s.dispatchAs(conn, insert), "ok") != 1.0 {
+		t.Error("角色升级为 readWrite 后同一连接应立即可写（动态角色未生效）")
 	}
 }
 
