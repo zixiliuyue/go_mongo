@@ -32,6 +32,7 @@ type ServerConfig struct {
 	TLSEnable      bool   `yaml:"tls_enable"`      // 是否启用 TLS 加密传输
 	TLSCertFile    string `yaml:"tls_cert_file"`   // TLS 证书文件路径（PEM 格式）
 	TLSKeyFile     string `yaml:"tls_key_file"`    // TLS 私钥文件路径（PEM 格式）
+	AuthEnable     bool   `yaml:"auth_enable"`     // 是否启用命令级鉴权（RBAC）
 	MonitorAddr    string `yaml:"monitor_addr"`    // HTTP 监控端点监听地址（如 ":8080"），为空则不启用
 }
 
@@ -121,6 +122,9 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("GODB_SERVER_TLS_KEY_FILE"); v != "" {
 		cfg.Server.TLSKeyFile = v
+	}
+	if v := os.Getenv("GODB_SERVER_AUTH_ENABLE"); v != "" {
+		cfg.Server.AuthEnable = strings.EqualFold(v, "true")
 	}
 	if v := os.Getenv("GODB_SERVER_MONITOR_ADDR"); v != "" {
 		cfg.Server.MonitorAddr = v

@@ -81,6 +81,7 @@ func run(configPath string) error {
 		Logger:         log,
 		MaxConnections: cfg.Server.MaxConnections,
 		TLSConfig:      tlsConfig,
+		AuthEnabled:    cfg.Server.AuthEnable,
 	})
 
 	// 后台周期性输出性能指标，满足“性能监控 + 日志记录”要求。

@@ -31,6 +31,8 @@ type Server struct {
 
 	tlsConfig *tls.Config // TLS 配置，nil 表示不启用
 
+	authEnabled bool // 是否启用命令级鉴权（RBAC）；false 时不校验权限
+
 	cursors *cursorManager // 服务端游标管理器，支持 find/getMore 分页
 
 	users    *userStore           // 用户与 SCRAM 凭据存储
@@ -48,6 +50,7 @@ type Options struct {
 	Logger         *logger.Logger
 	MaxConnections int
 	TLSConfig      *tls.Config // TLS 配置，nil 表示纯文本连接
+	AuthEnabled    bool        // 是否启用命令级鉴权（RBAC）
 }
 
 // New 创建服务器实例。maxConnections<=0 时使用默认值 1000。
@@ -57,15 +60,16 @@ func New(opts Options) *Server {
 		maxConns = 1000
 	}
 	return &Server{
-		engine:    opts.Engine,
-		log:       opts.Logger,
-		maxConns:  maxConns,
-		semaphore: make(chan struct{}, maxConns),
-		tlsConfig: opts.TLSConfig,
-		cursors:   newCursorManager(),
-		users:     newUserStore(opts.Engine),
-		sessions:  auth.NewSessionManager(auth.DefaultSessionTTL),
-		authConv:  newAuthConvManager(),
+		engine:      opts.Engine,
+		log:         opts.Logger,
+		maxConns:    maxConns,
+		semaphore:   make(chan struct{}, maxConns),
+		tlsConfig:   opts.TLSConfig,
+		authEnabled: opts.AuthEnabled,
+		cursors:     newCursorManager(),
+		users:       newUserStore(opts.Engine),
+		sessions:    auth.NewSessionManager(auth.DefaultSessionTTL),
+		authConv:    newAuthConvManager(),
 	}
 }
 
@@ -126,6 +130,9 @@ func (s *Server) acceptConn(conn net.Conn) {
 func (s *Server) handleConn(conn net.Conn) {
 	defer conn.Close()
 
+	// 每个连接持有独立的认证状态；SCRAM 握手成功后被填充。
+	cc := &connContext{}
+
 	for {
 		msg, err := wire.ReadMessage(conn)
 		if err != nil {
@@ -135,7 +142,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			return
 		}
 
-		if err := s.handleMessage(conn, msg); err != nil {
+		if err := s.handleMessage(conn, cc, msg); err != nil {
 			s.log.Debug("处理消息失败", "err", err)
 			return
 		}
@@ -144,7 +151,7 @@ func (s *Server) handleConn(conn net.Conn) {
 
 // handleMessage 根据 opcode 解析请求、分发命令并写回响应。
 // 错误日志中携带对端地址，便于排查问题。
-func (s *Server) handleMessage(conn net.Conn, msg *wire.Message) error {
+func (s *Server) handleMessage(conn net.Conn, cc *connContext, msg *wire.Message) error {
 	switch msg.Header.OpCode {
 	case wire.OpMsg:
 		cmd, err := wire.DecodeOpMsg(msg.Body)
@@ -152,7 +159,7 @@ func (s *Server) handleMessage(conn net.Conn, msg *wire.Message) error {
 			s.log.Error("OP_MSG 解码失败", "err", err, "remote", conn.RemoteAddr())
 			return err
 		}
-		resp := s.dispatch(cmd)
+		resp := s.dispatch(cc, cmd)
 		out, err := wire.EncodeOpMsg(msg.Header.RequestID, resp)
 		if err != nil {
 			s.log.Error("OP_MSG 编码失败", "err", err)
@@ -171,7 +178,7 @@ func (s *Server) handleMessage(conn net.Conn, msg *wire.Message) error {
 			s.log.Error("OP_QUERY 解码失败", "err", err, "remote", conn.RemoteAddr())
 			return err
 		}
-		resp := s.dispatch(req.Query)
+		resp := s.dispatch(cc, req.Query)
 		out, err := wire.EncodeOpReply(msg.Header.RequestID, resp)
 		if err != nil {
 			s.log.Error("OP_REPLY 编码失败", "err", err)
@@ -191,8 +198,9 @@ func (s *Server) handleMessage(conn net.Conn, msg *wire.Message) error {
 }
 
 // DispatchCommand 是给测试与内嵌调用使用的公开分发入口，直接返回响应文档。
+// 使用一个临时连接上下文，等价于未认证连接（鉴权关闭时行为不变）。
 func (s *Server) DispatchCommand(cmd bson.D) bson.D {
-	return s.dispatch(cmd)
+	return s.dispatch(&connContext{}, cmd)
 }
 
 // isClosed 以并发安全的方式读取关闭标志。

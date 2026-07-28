@@ -17,8 +17,9 @@ import (
 // commandContext 承载单条命令处理所需的上下文。
 type commandContext struct {
 	engine  *engine.Engine
-	dbName  string // 命令所属数据库名（取自命令文档的 $db 字段）
-	command bson.D // 完整命令文档
+	dbName  string       // 命令所属数据库名（取自命令文档的 $db 字段）
+	command bson.D       // 完整命令文档
+	conn    *connContext // 连接级认证状态，供鉴权与认证握手回写身份使用
 }
 
 // firstKey 返回命令文档的首个键，MongoDB 约定首个键即命令名。
@@ -41,11 +42,16 @@ func lookup(cmd bson.D, key string) any {
 
 // dispatch 根据命令名分发处理，返回响应文档。
 // 任何命令处理失败都会转换为 MongoDB 风格的错误响应，而非中断连接。
-func (s *Server) dispatch(cmd bson.D) bson.D {
+// 在分发前先执行命令级鉴权（若启用），未授权的命令直接返回 Unauthorized。
+func (s *Server) dispatch(cc *connContext, cmd bson.D) bson.D {
 	name, _ := firstKey(cmd)
 	dbName, _ := lookup(cmd, "$db").(string)
 
-	ctx := &commandContext{engine: s.engine, dbName: dbName, command: cmd}
+	ctx := &commandContext{engine: s.engine, dbName: dbName, command: cmd, conn: cc}
+
+	if err := s.authorize(ctx, name); err != nil {
+		return errorResponse(err)
+	}
 
 	switch strings.ToLower(name) {
 	case "hello", "ismaster", "isMaster":
@@ -76,6 +82,8 @@ func (s *Server) dispatch(cmd bson.D) bson.D {
 		return s.handleBulkWrite(ctx)
 	case "aggregate":
 		return s.handleAggregate(ctx)
+	case "explain":
+		return s.handleExplain(ctx)
 	case "createindexes":
 		return s.handleCreateIndexes(ctx)
 	case "listindexes":

@@ -204,12 +204,29 @@ func (m *indexManager) onUpdate(ns string, oldDoc, newDoc bson.M, docKey string)
 func (m *indexManager) lookup(ns string, filter bson.M) ([][]byte, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	keys, _, _, ok := m.selectIndex(ns, filter)
+	return keys, ok
+}
 
+// lookupPlan 与 lookup 语义一致，但额外返回命中的索引名与索引字段定义，
+// 供 explain 命令展示查询计划（winningPlan）使用。
+func (m *indexManager) lookupPlan(ns string, filter bson.M) ([][]byte, string, []IndexKey, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.selectIndex(ns, filter)
+}
+
+// selectIndex 在持有读锁的前提下为过滤条件选择可命中的索引。
+// 返回：候选文档 key、命中的索引名、索引字段定义、是否命中。
+// 选择顺序：先尝试等值索引（最精确、候选集最小），再尝试单字段范围索引。
+// 抽出该辅助方法避免 lookup 与 lookupPlan 各自重复取锁造成的嵌套加锁。
+func (m *indexManager) selectIndex(ns string, filter bson.M) ([][]byte, string, []IndexKey, bool) {
 	nsIdx := m.byNS[ns]
 	if len(nsIdx) == 0 || len(filter) == 0 {
-		return nil, false
+		return nil, "", nil, false
 	}
 
+	// 优先等值命中。
 	for _, idx := range nsIdx {
 		if vk, ok := buildLookupKey(idx, filter); ok {
 			bucket := idx.buckets[vk]
@@ -217,10 +234,12 @@ func (m *indexManager) lookup(ns string, filter bson.M) ([][]byte, bool) {
 			for _, k := range bucket {
 				keys = append(keys, []byte(k))
 			}
-			return keys, true
+			return keys, idx.name, idx.keys, true
 		}
 	}
-	return nil, false
+
+	// 其次范围命中（单字段索引 + 纯范围操作符）。
+	return m.rangeLookup(ns, filter)
 }
 
 // buildLookupKey 检查 filter 是否为该索引全部字段提供了等值约束，

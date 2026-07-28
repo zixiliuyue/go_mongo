@@ -7,7 +7,7 @@ godb 是一款兼容 MongoDB Wire Protocol 的嵌入式数据库。客户端可�
 - **线路协议版本**：支持 OP_MSG（Wire Protocol 17）和 OP_QUERY（旧版握手）
 - **数据格式**：BSON（Binary JSON）
 - **默认端口**：27017
-- **认证**：当前版本不启用认证（仅内网/开发环境使用）
+- **认证**：支持 SCRAM-SHA-256 认证与命令级鉴权（RBAC），默认关闭（`auth_enable: false`），仅内网/开发环境可免认证使用
 
 ---
 
@@ -30,6 +30,7 @@ godb 支持以下命令，通过 dispatch 表按命令名路由到对应处理�
 | `findAndModify` | 原子查找并修改/删除单个文档 | `handlers_write.go` |
 | `bulkWrite` | 批量混合写（六种操作，有序/无序） | `handlers_write.go` |
 | `aggregate` | 聚合管道（$match/$group/$sort/$project/$skip/$limit/$count） | `handlers.go` |
+| `explain` | 解释查询执行计划（COLLSCAN / IXSCAN + 执行统计） | `handlers_explain.go` |
 | `createIndexes` | 创建二级索引 | `handlers_index.go` |
 | `listIndexes` | 列出集合索引 | `handlers_index.go` |
 | `dropIndexes` | 删除索引（支持 `*` 全删） | `handlers_index.go` |
@@ -732,6 +733,59 @@ println(count)
 
 ---
 
+### explain
+
+解释一条查询命令“将如何被执行”，而不真正返回结果文档。用于验证二级索引是否被命中，
+以及扫描/返回的文档规模，是调优与教学演示的关键能力。
+
+MongoDB 约定 explain 以被包裹命令的形式下发。当前支持内层 `find` 与 `count`：
+
+**OP_MSG 协议格式：**
+
+```javascript
+{
+  explain: { find: "users", filter: { city: "bj" } },
+  verbosity: "executionStats",   // 可选；本实现始终返回 executionStats
+  $db: "testdb"
+}
+```
+
+**响应格式：**
+
+```json
+{
+  "queryPlanner": {
+    "namespace": "testdb.users",
+    "winningPlan": { "stage": "IXSCAN", "indexName": "city_1", "keyPattern": { "city": 1 } },
+    "rejectedPlans": []
+  },
+  "executionStats": {
+    "nReturned": 2,
+    "totalKeysExamined": 2,
+    "totalDocsExamined": 2,
+    "executionTimeMicros": 37
+  },
+  "ok": 1.0
+}
+```
+
+| 字段 | 说明 |
+|------|------|
+| `winningPlan.stage` | `COLLSCAN`（全表扫描）或 `IXSCAN`（命中等值二级索引） |
+| `winningPlan.indexName` / `keyPattern` | 命中的索引名与字段定义（仅 IXSCAN） |
+| `executionStats.nReturned` | 通过过滤条件后返回的文档数 |
+| `executionStats.totalKeysExamined` | 索引候选主键数（仅 IXSCAN 有意义） |
+| `executionStats.totalDocsExamined` | 实际读取并复核的文档数 |
+
+- 命中等值索引时 `stage=IXSCAN`，`totalDocsExamined` 仅为候选主键对应文档数；
+- 无可用索引时 `stage=COLLSCAN`，`totalDocsExamined` 等于集合内文档总数；
+- 内层命令非 `find`/`count` 或参数非法时返回 `BadValue`。
+
+> **与标准 MongoDB 的偏差**：本实现固定返回 `queryPlanner + executionStats` 两段，
+> 不区分 `queryPlanner`/`allPlansExecution` 等 verbosity 级别；仅覆盖 find/count 内层命令。
+
+---
+
 ### createIndexes / listIndexes / dropIndexes
 
 管理集合的二级索引。二级索引为指定字段建立“字段值 → 文档主键”的倒排映射，
@@ -739,8 +793,9 @@ println(count)
 创建时会回填现有文档。
 
 > 注意：索引目录（名称与字段定义）持久化到底层存储，进程重启后自动恢复并回填倒排桶；
-> 倒排桶本身不落盘。仅等值查询（字面量或 `{$eq: v}`）且过滤条件覆盖索引全部字段时命中，
-> 范围查询会回退全表扫描。
+> 倒排桶本身不落盘。等值查询（字面量或 `{$eq: v}`）且过滤条件覆盖索引全部字段时命中；
+> **单字段索引额外支持范围查询命中**（`$gt/$gte/$lt/$lte`）；复合索引的范围前缀命中暂未实现，
+> 此类查询回退全表扫描。
 
 **createIndexes：**
 
@@ -874,8 +929,10 @@ godb 实现了 RFC 5802 / RFC 7677 定义的 SCRAM-SHA-256 认证。相较明文
   对 ASCII 与绝大多数口令等价；含特殊 Unicode 组合字符时可能与严格 SASLprep 有差异；
 - **channel binding**：实现 GS2 flag `n`/`y`（不使用真实 CB）并校验其一致性；客户端请求
   真实 CB（`p=`）会被拒绝，因未与 TLS 层协商 tls-server-end-point；
-- **鉴权（授权）**：`roles` 已持久化但当前不做命令级权限校验（认证 ≠ 授权），
-  与项目「聚焦认证」的范围一致，后续可扩展；
+- **鉴权（授权）**：命令级鉴权（RBAC）已实现为可选能力，通过 `auth_enable: true` 启用。
+  启用后，认证用户按角色（read/readWrite/dbAdmin/userAdmin/dbOwner/root）判定命令权限；
+  未认证连接被拒绝执行数据命令。默认为关闭（`auth_enable: false`），保持嵌入式/开发场景
+  零摩擦，与既有特性兼容。
 - **传输加密**：SCRAM 抵御口令泄露，但为防网络嗅探仍建议启用 TLS（`Options.TLSConfig`）。
 
 ---
@@ -1144,10 +1201,9 @@ main().catch(console.error);
 
 ## 限制说明
 
-- 不支持索引（当前为全表扫描）
-- 不支持聚合管道（aggregation pipeline）
-- 不支持事务
-- 不支持认证/授权
-- 不支持分片
-- 单文档最大 16MB（BSON 限制）
-- 查询结果无分页游标（cursor id 固定为 0）
+- 二级索引仅支持内存态：单字段索引支持等值与范围命中，复合索引仅支持等值命中（见上文说明）；
+- 聚合管道为内存执行（无外部溢写），暂不支持 `$facet`/`$graphLookup` 等阶段；
+- 不支持多文档事务；
+- 命令级鉴权（RBAC）已实现为可选能力（`auth_enable`），暂不支持细粒度库/集合级权限与分片；
+- 单文档最大 16MB（BSON 限制）；
+- 大结果集游标为快照语义，占用与结果规模成正比的内存。

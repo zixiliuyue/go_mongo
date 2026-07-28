@@ -249,6 +249,16 @@ func (s *Server) handleSaslContinue(ctx *commandContext) bson.D {
 	}
 	s.auditAuth("认证成功", entry.db, entry.conv.Username(), true)
 
+	// 将认证身份绑定到当前连接，供后续命令的命令级鉴权使用。
+	if ctx.conn != nil {
+		ctx.conn.authed = true
+		ctx.conn.username = entry.conv.Username()
+		ctx.conn.authDB = entry.db
+		if rec, ok := s.users.GetUser(entry.db, entry.conv.Username()); ok {
+			ctx.conn.roles = rec.Roles
+		}
+	}
+
 	return bson.D{
 		{Key: "conversationId", Value: convID},
 		{Key: "done", Value: true},

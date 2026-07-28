@@ -11,6 +11,7 @@ package engine
 
 import (
 	"testing"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 
@@ -283,6 +284,40 @@ func TestBulkWriteBadUpdateOperator(t *testing.T) {
 		{Type: BulkUpdateOne, Filter: bson.M{"_id": 1}, Update: bson.M{"$mul": bson.M{"v": 2}}},
 	}, true); err == nil {
 		t.Error("不支持的更新操作符应报错")
+	}
+}
+
+// TestBulkWrite1000RecordsUnder100ms 验证 1000 条 bulkWrite 的耗时不超过 100ms。
+// 对应项目说明书 §3 性能指标：bulkWrite 命令处理 1000 条记录的平均耗时不超过 100ms。
+func TestBulkWrite1000RecordsUnder100ms(t *testing.T) {
+	if testing.Short() {
+		t.Skip("跳过性能断言测试")
+	}
+	store, err := storage.Open(storage.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("打开存储失败: %v", err)
+	}
+	defer store.Close()
+	c := New(store, nil).Collection("perf.bulk")
+	ops := make([]BulkOp, 1000)
+	for j := range ops {
+		ops[j] = BulkOp{Type: BulkInsertOne, Document: bson.M{"v": j, "payload": "x"}}
+	}
+	// 多次测量取平均，降低单次噪声。
+	const runs = 5
+	var total time.Duration
+	for i := 0; i < runs; i++ {
+		start := time.Now()
+		if _, err := c.BulkWrite(ops, false); err != nil {
+			t.Fatalf("bulkWrite 失败: %v", err)
+		}
+		total += time.Since(start)
+	}
+	avg := total / runs
+	if avg > 100*time.Millisecond {
+		t.Errorf("1000 条 bulkWrite 平均耗时 %v, 超过 100ms 阈值", avg)
+	} else {
+		t.Logf("1000 条 bulkWrite 平均耗时 %v (阈值 100ms) ✅", avg)
 	}
 }
 
