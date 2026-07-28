@@ -26,6 +26,7 @@
 
 - **MongoDB 查询语法兼容**：支持 `$eq / $ne / $gt / $gte / $lt / $lte / $in / $nin / $and / $or / $nor / $not / $exists / $regex / $size / $all / $mod / $type / $elemMatch` 等操作符，支持点号嵌套路径与数组字段匹配。
 - **日志结构磁盘存储引擎**：类 Bitcask 设计，追加写 + 内存 keydir 索引，支持数据文件滚动、CRC 完整性校验、墓碑删除与空间压缩（compaction）。
+- **预写日志（WAL）与崩溃恢复**：可选启用（`enable_wal`），写路径先写 WAL（CRC + LSN），进程崩溃重启后先重放数据文件再补齐 WAL 记录，实现“已写 WAL 即不丢失”；数据落盘后 checkpoint 截断 WAL。配合 `writeConcern: {j: true}` 提供“确认即已落盘”的 journaling 语义。
 - **MongoDB 线路协议**：实现 `OP_MSG`（2013）与 `OP_QUERY`/`OP_REPLY` 握手路径，兼容现代 MongoDB 驱动与 `mongosh`。
 - **完整 CRUD**：`insert / find / update / delete / count`，更新支持 `$set / $unset / $inc / $mul / $min / $max / $rename / $push / $pull / $pop / $addToSet` 及整体替换。
 - **SCRAM-SHA-256 认证与命令级鉴权（RBAC）**：`createUser / updateUser / dropUser / usersInfo` 用户管理与 `saslStart / saslContinue` 完整挑战-响应握手（RFC 5802/7677）；仅存 salt/迭代次数/StoredKey/ServerKey，支持互相认证、会话令牌与强口令策略。可选启用命令级鉴权（`auth_enable`），认证用户按角色（read/readWrite/dbAdmin/userAdmin/dbOwner/root）判定命令权限。
@@ -33,7 +34,7 @@
 - **复合写语义**：`findAndModify`（原子查找并修改/删除，支持 query/sort/update/new/upsert/fields/remove）与 `bulkWrite`（六种操作、有序/无序、部分失败汇总），在引擎级写锁下保证复合操作原子性。
 - **查询增强**：`find` 支持多级排序（`sort`）、分页（`skip` / `limit`）与字段投影（`projection`，含点号嵌套路径）。
 - **游标分页**：`find` / `aggregate` 按 `batchSize` 分批，返回非零 `cursor.id`，配合 `getMore` / `killCursors` 分批拉取与释放。
-- **聚合管道**：`aggregate` 支持 `$match / $project / $addFields / $set / $sort / $skip / $limit / $count / $group / $unwind / $lookup`；`$project`/`$addFields` 支持表达式（算术/字符串/比较/逻辑/`$cond`/`$ifNull`/`$size` 等），`$lookup` 采用哈希关联做同库等值连接，分组累加器覆盖 `$sum / $avg / $min / $max / $first / $last / $push`。
+- **聚合管道**：`aggregate` 支持 `$match / $project / $addFields / $set / $sort / $skip / $limit / $count / $group / $unwind / $lookup / $bucket / $facet / $graphLookup`；`$project`/`$addFields` 支持表达式（算术/字符串/比较/逻辑/`$cond`/`$ifNull`/`$size` 等），`$lookup` 采用哈希关联做同库等值连接，`$graphLookup` 支持同库递归关联（含 `maxDepth`），分组累加器覆盖 `$sum / $avg / $min / $max / $first / $last / $push`；`$sort` 在超阈值时自动启用**外部归并排序溢写**（临时文件 k 路归并），避免大结果集撑爆内存。
 - **运维与元数据命令**：`listDatabases / listCollections / dbStats / collStats / serverStatus / create / drop`，便于 mongosh/Compass 浏览结构与查看运行指标。
 - **TTL 自动过期**：单字段时间索引可声明 `expireAfterSeconds`，后台回收器周期性删除过期文档，适合会话/缓存/临时数据场景。
 - **二级索引**：`createIndexes / listIndexes / dropIndexes`，为查询建立内存倒排索引，将命中查询从全表扫描 O(n) 降为按主键定位；支持单字段与复合索引，**单字段索引额外支持范围查询命中**（`$gt / $gte / $lt / $lte`），写入时自动维护，索引目录持久化后进程重启自动恢复。
@@ -208,6 +209,7 @@ storage:
   data_dir: ./data
   max_datafile_mb: 128
   sync_on_write: false
+  enable_wal: false      # 可选：启用预写日志（WAL）与崩溃恢复
 log:
   level: info
   format: text
@@ -225,6 +227,7 @@ log:
 | `GODB_SERVER_AUTH_ENABLE` | `server.auth_enable` |
 | `GODB_STORAGE_DATA_DIR` | `storage.data_dir` |
 | `GODB_STORAGE_SYNC_ON_WRITE` | `storage.sync_on_write` |
+| `GODB_STORAGE_ENABLE_WAL` | `storage.enable_wal` |
 | `GODB_LOG_LEVEL` | `log.level` |
 | `GODB_LOG_FORMAT` | `log.format` |
 
@@ -377,13 +380,13 @@ make bench
 本项目聚焦于查询语法兼容、存储引擎与协议实现，以下为有意识的取舍：
 
 - **二级索引仅支持内存态**：索引目录（名称与字段定义）持久化到底层存储，**进程重启后自动恢复**；倒排桶由文档派生，重启时通过回填重建。等值查询（字面量或 `{$eq: v}`）命中单/复合索引；**单字段索引额外维护有序条目列表**，支持范围查询（`$gt/$gte/$lt/$lte`，O(log n) 定位）、`$in` 多值命中，以及 `sort` 免排序（按索引顺序输出）；候选集仍由 matcher 复核。复合索引的范围前缀命中暂未实现，此类查询回退全表扫描。
-- **聚合管道为内存执行**：`aggregate` 一次性载入结果在内存中逐阶段处理，未做外部排序/溢写，适合中小规模数据集；已支持 `$addFields`/`$set`，`$lookup` 仅支持同库等值连接（不支持 `pipeline`/`let` 子管道形式），暂未实现 `$facet`、`$graphLookup` 等阶段。
+- **聚合管道为内存执行**：`aggregate` 逐阶段处理，`$sort` 超阈值时启用外部归并排序溢写（临时文件）以控制内存；已支持 `$addFields`/`$set`/`$bucket`/`$facet`/`$graphLookup`，`$lookup`/`$graphLookup` 仅支持同库关联（不支持 `pipeline`/`let` 子管道形式），其余阶段（如 `$replaceRoot`）暂未实现。
 - **游标为快照语义**：`find` / `aggregate` 在查询时一次性取全量结果并按 `batchSize` 分批，游标带空闲过期回收；大结果集会占用与结果规模成正比的内存。
 - **认证已实现、鉴权可选可关闭**：支持 SCRAM-SHA-256 认证与用户管理，`roles` 已持久化；
   命令级鉴权（RBAC）通过 `auth_enable: true` 启用，默认关闭以保持兼容性。
   SCRAM 用户口令的规范化用原始 UTF-8 近似 SASLprep（零外部依赖取舍），channel binding 仅支持 `n`/`y`（不使用真实 CB）。
 - **`InsertMany` 非原子**：失败时已插入的文档不回滚。
-- **复合写无跨操作事务**：`bulkWrite` 遇错不回滚已完成操作（有序模式停在错误处、无序模式汇总错误）；`writeConcern`/journaling 选项在单机实现中被接受但按“已落盘即确认”处理。
+- **复合写无跨操作事务**：`bulkWrite` 遇错不回滚已完成操作（有序模式停在错误处、无序模式汇总错误）；`writeConcern: {j: true}` 已支持——启用 WAL 时确认前强制刷盘（journaling 语义），未启用 WAL 时退化为数据文件刷盘。
 - **压缩（compaction）为全量阻塞式**：适合低峰期后台触发，未做增量分级压缩。
 
 ---

@@ -561,7 +561,8 @@ println(count)
 
 > **与标准 MongoDB 的偏差**：本实现不提供跨操作的事务回滚（与项目“无事务”的已知限制一致）；
 > 官方驱动通常把 bulkWrite 拆分为底层 insert/update/delete 命令，这里提供单命令聚合入口。
-> `writeConcern` / journaling 选项在本单机实现中被接受但按“已落盘即确认”处理（见 README 已知限制）。
+> `writeConcern: {j: true}` 已支持：启用 WAL 时确认前强制刷盘（WAL 先落盘 + 数据文件 checkpoint），
+> 提供 journaling 级别的持久化保证；未启用 WAL 时退化为数据文件刷盘。其余 `writeConcern` 字段被接受但不额外处理。
 
 ---
 
@@ -643,6 +644,9 @@ println(count)
 | `$unwind` | 展开数组字段，每个元素生成一条独立文档，保留其余字段 |
 | `$addFields` / `$set` | 计算表达式并合并为新字段（保留原字段，不裁剪） |
 | `$lookup` | 与**同库**另一集合做等值左外连接，匹配结果以数组写入指定字段 |
+| `$bucket` | 按升序 `boundaries` 将文档分入区间桶，对每桶做累加器聚合（支持 `default` 桶） |
+| `$facet` | 在同一输入上并行执行多个子管道，输出各自结果数组 |
+| `$graphLookup` | 同库递归关联：沿 `connectFromField→connectToField` 迭代查找并汇总到 `as`（支持 `maxDepth`） |
 
 `$group` 的 `_id` 可为 `null`（全部归一组）、字段引用（`"$field"`）或常量；累加器实参同样支持字段引用与常量（如 `{$sum: 1}` 用于计数）。
 
@@ -1252,8 +1256,8 @@ main().catch(console.error);
 ## 限制说明
 
 - 二级索引仅支持内存态：单字段索引支持等值与范围命中，复合索引仅支持等值命中（见上文说明）；
-- 聚合管道为内存执行（无外部溢写），暂不支持 `$facet`/`$graphLookup` 等阶段；
-- 不支持多文档事务（InsertMany/bulkWrite 失败不回滚）；
+- 聚合管道逐阶段内存执行，`$sort` 超阈值时启用外部归并排序溢写；已支持 `$bucket`/`$facet`/`$graphLookup`（同库）；
+- 不支持多文档事务（InsertMany/bulkWrite 失败不回滚）；`writeConcern:{j:true}` 提供 journaling 刷盘（需启用 WAL）；
 - 命令级鉴权（RBAC）已实现为可选能力（`auth_enable`），暂不支持细粒度库/集合级权限与分片；
 - TTL 自动过期已支持（单字段时间索引 + 后台回收），暂不支持 Schema 校验与变更流（Change Stream）；
 - 单文档最大 16MB（BSON 限制）；
