@@ -84,9 +84,13 @@ func run(configPath string) error {
 		AuthEnabled:    cfg.Server.AuthEnable,
 	})
 
-	// 后台周期性输出性能指标，满足“性能监控 + 日志记录”要求。
+	// 后台周期性输出性能指标，满足"性能监控 + 日志记录"要求。
 	stopMetrics := startMetricsReporter(log, m)
 	defer close(stopMetrics)
+
+	// 后台周期性回收 TTL 过期文档。
+	stopTTL := startTTLReaper(log, eng)
+	defer close(stopTTL)
 
 	// 启动 HTTP 监控端点（健康检查 + Prometheus 指标），便于容器化部署和运维监控。
 	var monitorSrv *http.Server
@@ -119,6 +123,32 @@ func run(configPath string) error {
 		srv.Close()
 		return nil
 	}
+}
+
+// startTTLReaper 启动一个后台协程，每 60 秒回收一次 TTL 过期文档。
+// 返回的 channel 被关闭时，协程退出。
+func startTTLReaper(log *logger.Logger, eng *engine.Engine) chan struct{} {
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				n, err := eng.ReapExpired(time.Now())
+				if err != nil {
+					log.Warn("TTL 回收出错", "err", err)
+					continue
+				}
+				if n > 0 {
+					log.Info("TTL 回收过期文档", "deleted", n)
+				}
+			}
+		}
+	}()
+	return stop
 }
 
 // startMetricsReporter 启动一个后台协程，每 30 秒输出一次指标快照。

@@ -280,7 +280,7 @@ func TestFindAndModifyBadUpdate(t *testing.T) {
 	c := newTestCollection(t)
 	c.InsertOne(bson.M{"_id": 1})
 	if _, err := c.FindAndModify(FindAndModifyOptions{
-		Query: bson.M{"_id": 1}, Update: bson.M{"$mul": bson.M{"v": 2}},
+		Query: bson.M{"_id": 1}, Update: bson.M{"$bogus": bson.M{"v": 2}},
 	}); err == nil {
 		t.Error("不支持的更新操作符应报错")
 	}

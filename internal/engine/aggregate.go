@@ -105,6 +105,8 @@ func (ctx *aggContext) applyStage(docs []bson.M, stage bson.M) ([]bson.M, error)
 		return stageGroup(docs, spec)
 	case "$unwind":
 		return stageUnwind(docs, spec)
+	case "$addFields", "$set":
+		return stageAddFields(docs, spec)
 	case "$lookup":
 		return ctx.stageLookup(docs, spec)
 	default:

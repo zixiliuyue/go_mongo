@@ -182,3 +182,30 @@ func TestIndexEndToEndQuery(t *testing.T) {
 		t.Errorf("索引查询应命中 2 条北京文档: %+v", batch)
 	}
 }
+
+// TestCreateTTLIndex 验证 createIndexes 携带 expireAfterSeconds 时创建 TTL 索引，
+// 并在 listIndexes 中返回 expireAfterSeconds。
+func TestCreateTTLIndex(t *testing.T) {
+	s := newTestServer(t)
+	r := s.DispatchCommand(bson.D{
+		{Key: "createIndexes", Value: "sessions"},
+		{Key: "$db", Value: "test"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{
+				{Key: "key", Value: bson.D{{Key: "createdAt", Value: 1}}},
+				{Key: "name", Value: "ttl"},
+				{Key: "expireAfterSeconds", Value: 3600},
+			},
+		}},
+	})
+	if respValue(r, "ok") != 1.0 {
+		t.Fatalf("创建 TTL 索引应成功: %+v", r)
+	}
+
+	lr := s.DispatchCommand(bson.D{{Key: "listIndexes", Value: "sessions"}, {Key: "$db", Value: "test"}})
+	batch := respValue(respValue(lr, "cursor").(bson.D), "firstBatch").(bson.A)
+	idx := batch[0].(bson.D)
+	if respValue(idx, "expireAfterSeconds") != int32(3600) {
+		t.Errorf("期望 expireAfterSeconds=3600: %+v", idx)
+	}
+}

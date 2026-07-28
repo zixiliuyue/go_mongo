@@ -158,6 +158,16 @@ func buildOperator(op string, arg any, field string) (condition, error) {
 		return &existsCond{field: field, want: b}, nil
 	case "$regex":
 		return buildRegexOp(field, arg)
+	case "$size":
+		return buildSizeOp(field, arg)
+	case "$all":
+		return buildAllOp(field, arg)
+	case "$mod":
+		return buildModOp(field, arg)
+	case "$type":
+		return buildTypeOp(field, arg)
+	case "$elemMatch":
+		return buildElemMatchOp(field, arg)
 	case "$not":
 		// $not 对字段上的子操作符文档取反。
 		sub, ok := toMap(arg)
@@ -199,4 +209,103 @@ func buildRegexOp(field string, arg any) (condition, error) {
 		return nil, errs.Wrap(err, errs.CodeBadValue, "非法的正则表达式")
 	}
 	return &fieldCond{field: field, op: &regexOp{re: re}}, nil
+}
+
+// buildSizeOp 构建 $size：匹配“字段是数组且长度恰为 n”的文档。
+func buildSizeOp(field string, arg any) (condition, error) {
+	n, ok := toInt(arg)
+	if !ok || n < 0 {
+		return nil, errs.New(errs.CodeBadValue, "$size 的值必须是非负整数")
+	}
+	return &sizeCond{field: field, size: n}, nil
+}
+
+// buildAllOp 构建 $all：匹配“字段数组包含给定数组的全部元素”的文档。
+func buildAllOp(field string, arg any) (condition, error) {
+	arr, ok := toSlice(arg)
+	if !ok {
+		return nil, errs.New(errs.CodeBadValue, "$all 的值必须是数组")
+	}
+	return &allCondField{field: field, values: arr}, nil
+}
+
+// buildModOp 构建 $mod：匹配“字段值 % divisor == remainder”的文档。
+// 参数形如 [divisor, remainder]。
+func buildModOp(field string, arg any) (condition, error) {
+	arr, ok := toSlice(arg)
+	if !ok || len(arr) != 2 {
+		return nil, errs.New(errs.CodeBadValue, "$mod 的值必须是 [divisor, remainder] 两元素数组")
+	}
+	divisor, ok1 := toFloat(arr[0])
+	remainder, ok2 := toFloat(arr[1])
+	if !ok1 || !ok2 || divisor == 0 {
+		return nil, errs.New(errs.CodeBadValue, "$mod 的除数与余数必须是数字且除数非零")
+	}
+	return &fieldCond{field: field, op: &modOp{divisor: divisor, remainder: remainder}}, nil
+}
+
+// buildTypeOp 构建 $type：匹配“字段值的 BSON 类型别名等于给定类型”的文档。
+func buildTypeOp(field string, arg any) (condition, error) {
+	name, ok := arg.(string)
+	if !ok || name == "" {
+		return nil, errs.New(errs.CodeBadValue, "$type 的值必须是非空类型别名字符串")
+	}
+	return &fieldCond{field: field, op: &typeOp{typeName: name}}, nil
+}
+
+// buildElemMatchOp 构建 $elemMatch：匹配“字段数组中存在某元素满足子条件”的文档。
+func buildElemMatchOp(field string, arg any) (condition, error) {
+	sub, ok := toMap(arg)
+	if !ok {
+		return nil, errs.New(errs.CodeBadValue, "$elemMatch 的值必须是文档")
+	}
+	// 两种子条件形态：
+	//   - 操作符文档 {$gt:1,$lt:5}：对每个数组元素“自身”施加值操作符；
+	//   - 字段条件文档 {a:1, b:{$gt:2}}：把每个数组元素当作子文档施加字段条件。
+	if hasOperatorKey(sub) {
+		ops, err := buildElemValueOps(sub)
+		if err != nil {
+			return nil, err
+		}
+		return &elemMatchCond{field: field, elemOps: ops}, nil
+	}
+	inner, err := compileDocument(sub)
+	if err != nil {
+		return nil, err
+	}
+	return &elemMatchCond{field: field, subDoc: inner}, nil
+}
+
+// buildElemValueOps 将 $elemMatch 的操作符子文档编译为一组直接作用于元素值的操作符。
+// 复用 buildOperator（以空字段名）产出的 fieldCond，提取其内部 valueOp。
+func buildElemValueOps(sub map[string]any) ([]valueOp, error) {
+	ops := make([]valueOp, 0, len(sub))
+	for op, arg := range sub {
+		c, err := buildOperator(op, arg, "")
+		if err != nil {
+			return nil, err
+		}
+		fc, ok := c.(*fieldCond)
+		if !ok {
+			return nil, errs.Newf(errs.CodeBadValue, "$elemMatch 暂不支持的元素操作符: %s", op)
+		}
+		ops = append(ops, fc.op)
+	}
+	return ops, nil
+}
+
+// toInt 尝试将常见数字类型转换为 int。
+func toInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int32:
+		return int(n), true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
 }

@@ -24,6 +24,33 @@ import (
 	"github.com/gomongo/godb/internal/query"
 )
 
+// stageAddFields 实现 $addFields / $set：对每个文档按规格求值表达式，
+// 将结果字段“合并”进原文档（保留原有其他字段），已存在字段则被覆盖。
+// 与 $project 的区别在于：$addFields 不裁剪未列出的字段。
+func stageAddFields(docs []bson.M, spec any) ([]bson.M, error) {
+	specM, ok := asBSONM(spec)
+	if !ok {
+		return nil, errs.New(errs.CodeBadValue, "$addFields 的参数必须是文档")
+	}
+	if len(specM) == 0 {
+		return nil, errs.New(errs.CodeBadValue, "$addFields 规格不能为空")
+	}
+
+	out := make([]bson.M, len(docs))
+	for i, doc := range docs {
+		merged := deepCopyDoc(doc)
+		for field, exprSpec := range specM {
+			val, err := evalAggExpr(doc, exprSpec)
+			if err != nil {
+				return nil, err
+			}
+			merged[field] = val
+		}
+		out[i] = merged
+	}
+	return out, nil
+}
+
 // stageProjectExpr 执行表达式投影：对每个文档按投影规格逐字段求值，生成新文档。
 //
 // 规格中每个字段的值可为：

@@ -24,16 +24,18 @@
 
 ## 核心特性
 
-- **MongoDB 查询语法兼容**：支持 `$eq / $ne / $gt / $gte / $lt / $lte / $in / $nin / $and / $or / $nor / $not / $exists / $regex` 等常用操作符，支持点号嵌套路径与数组字段匹配。
+- **MongoDB 查询语法兼容**：支持 `$eq / $ne / $gt / $gte / $lt / $lte / $in / $nin / $and / $or / $nor / $not / $exists / $regex / $size / $all / $mod / $type / $elemMatch` 等操作符，支持点号嵌套路径与数组字段匹配。
 - **日志结构磁盘存储引擎**：类 Bitcask 设计，追加写 + 内存 keydir 索引，支持数据文件滚动、CRC 完整性校验、墓碑删除与空间压缩（compaction）。
 - **MongoDB 线路协议**：实现 `OP_MSG`（2013）与 `OP_QUERY`/`OP_REPLY` 握手路径，兼容现代 MongoDB 驱动与 `mongosh`。
-- **完整 CRUD**：`insert / find / update / delete / count`，更新支持 `$set / $unset / $inc` 及整体替换。
+- **完整 CRUD**：`insert / find / update / delete / count`，更新支持 `$set / $unset / $inc / $mul / $min / $max / $rename / $push / $pull / $pop / $addToSet` 及整体替换。
 - **SCRAM-SHA-256 认证与命令级鉴权（RBAC）**：`createUser / updateUser / dropUser / usersInfo` 用户管理与 `saslStart / saslContinue` 完整挑战-响应握手（RFC 5802/7677）；仅存 salt/迭代次数/StoredKey/ServerKey，支持互相认证、会话令牌与强口令策略。可选启用命令级鉴权（`auth_enable`），认证用户按角色（read/readWrite/dbAdmin/userAdmin/dbOwner/root）判定命令权限。
 - **查询计划解释（explain）**：`explain` 命令报告查询走全表扫描（COLLSCAN）还是命中二级索引（IXSCAN），并给出 `nReturned / totalKeysExamined / totalDocsExamined` 执行统计，便于验证索引命中与调优。
 - **复合写语义**：`findAndModify`（原子查找并修改/删除，支持 query/sort/update/new/upsert/fields/remove）与 `bulkWrite`（六种操作、有序/无序、部分失败汇总），在引擎级写锁下保证复合操作原子性。
 - **查询增强**：`find` 支持多级排序（`sort`）、分页（`skip` / `limit`）与字段投影（`projection`，含点号嵌套路径）。
 - **游标分页**：`find` / `aggregate` 按 `batchSize` 分批，返回非零 `cursor.id`，配合 `getMore` / `killCursors` 分批拉取与释放。
-- **聚合管道**：`aggregate` 支持 `$match / $project / $sort / $skip / $limit / $count / $group / $unwind / $lookup`；`$project` 支持表达式投影（算术/字符串/比较/逻辑/`$cond`/`$ifNull`/`$size` 等），`$lookup` 采用哈希关联做同库等值连接，分组累加器覆盖 `$sum / $avg / $min / $max / $first / $last / $push`。
+- **聚合管道**：`aggregate` 支持 `$match / $project / $addFields / $set / $sort / $skip / $limit / $count / $group / $unwind / $lookup`；`$project`/`$addFields` 支持表达式（算术/字符串/比较/逻辑/`$cond`/`$ifNull`/`$size` 等），`$lookup` 采用哈希关联做同库等值连接，分组累加器覆盖 `$sum / $avg / $min / $max / $first / $last / $push`。
+- **运维与元数据命令**：`listDatabases / listCollections / dbStats / collStats / serverStatus / create / drop`，便于 mongosh/Compass 浏览结构与查看运行指标。
+- **TTL 自动过期**：单字段时间索引可声明 `expireAfterSeconds`，后台回收器周期性删除过期文档，适合会话/缓存/临时数据场景。
 - **二级索引**：`createIndexes / listIndexes / dropIndexes`，为查询建立内存倒排索引，将命中查询从全表扫描 O(n) 降为按主键定位；支持单字段与复合索引，**单字段索引额外支持范围查询命中**（`$gt / $gte / $lt / $lte`），写入时自动维护，索引目录持久化后进程重启自动恢复。
 - **TLS 加密传输**：支持 TLS 1.2+ 加密连接，保证传输数据全程加密（可选启用）。
 - **企业级工程规范**：统一错误码体系、结构化日志、原子指标监控（含 P50/P90/P99 延迟分位数）、YAML + 环境变量配置、并发安全设计、依赖倒置的接口化架构。
@@ -375,7 +377,7 @@ make bench
 本项目聚焦于查询语法兼容、存储引擎与协议实现，以下为有意识的取舍：
 
 - **二级索引仅支持内存态**：索引目录（名称与字段定义）持久化到底层存储，**进程重启后自动恢复**；倒排桶由文档派生，重启时通过回填重建。等值查询（字面量或 `{$eq: v}`）命中单/复合索引；**单字段索引支持范围查询命中**（`$gt/$gte/$lt/$lte`，遍历桶按区间筛选候选主键，仍由 matcher 复核）；复合索引的范围前缀命中暂未实现，此类查询回退全表扫描。
-- **聚合管道为内存执行**：`aggregate` 一次性载入结果在内存中逐阶段处理，未做外部排序/溢写，适合中小规模数据集；`$lookup` 仅支持同库等值连接（不支持 `pipeline`/`let` 子管道形式），暂未实现 `$facet`、`$graphLookup` 等阶段。
+- **聚合管道为内存执行**：`aggregate` 一次性载入结果在内存中逐阶段处理，未做外部排序/溢写，适合中小规模数据集；已支持 `$addFields`/`$set`，`$lookup` 仅支持同库等值连接（不支持 `pipeline`/`let` 子管道形式），暂未实现 `$facet`、`$graphLookup` 等阶段。
 - **游标为快照语义**：`find` / `aggregate` 在查询时一次性取全量结果并按 `batchSize` 分批，游标带空闲过期回收；大结果集会占用与结果规模成正比的内存。
 - **认证已实现、鉴权可选可关闭**：支持 SCRAM-SHA-256 认证与用户管理，`roles` 已持久化；
   命令级鉴权（RBAC）通过 `auth_enable: true` 启用，默认关闭以保持兼容性。

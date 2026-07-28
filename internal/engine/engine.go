@@ -79,7 +79,7 @@ func (e *Engine) rebuildIndexes() error {
 	}
 	for _, ent := range entries {
 		coll := e.Collection(ent.NS)
-		if err := e.indexes.create(ent.NS, ent.Name, ent.Keys, false, coll.backfillIndex); err != nil {
+		if err := e.indexes.create(ent.NS, ent.Name, ent.Keys, ent.ExpireAfter, false, coll.backfillIndex); err != nil {
 			return err
 		}
 	}

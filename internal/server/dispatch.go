@@ -84,6 +84,20 @@ func (s *Server) dispatch(cc *connContext, cmd bson.D) bson.D {
 		return s.handleAggregate(ctx)
 	case "explain":
 		return s.handleExplain(ctx)
+	case "listdatabases":
+		return s.handleListDatabases(ctx)
+	case "listcollections":
+		return s.handleListCollections(ctx)
+	case "dbstats":
+		return s.handleDBStats(ctx)
+	case "collstats":
+		return s.handleCollStats(ctx)
+	case "serverstatus":
+		return s.handleServerStatus(ctx)
+	case "create":
+		return s.handleCreate(ctx)
+	case "drop":
+		return s.handleDrop(ctx)
 	case "createindexes":
 		return s.handleCreateIndexes(ctx)
 	case "listindexes":

@@ -31,6 +31,13 @@ godb 支持以下命令，通过 dispatch 表按命令名路由到对应处理�
 | `bulkWrite` | 批量混合写（六种操作，有序/无序） | `handlers_write.go` |
 | `aggregate` | 聚合管道（$match/$group/$sort/$project/$skip/$limit/$count） | `handlers.go` |
 | `explain` | 解释查询执行计划（COLLSCAN / IXSCAN + 执行统计） | `handlers_explain.go` |
+| `listDatabases` | 列出所有数据库及大小 | `handlers_meta.go` |
+| `listCollections` | 列出当前库下的集合 | `handlers_meta.go` |
+| `dbStats` | 数据库级统计（集合数/文档数/大小） | `handlers_meta.go` |
+| `collStats` | 集合级统计（文档数/大小） | `handlers_meta.go` |
+| `serverStatus` | 服务器运行指标（opcounters/延迟分位数） | `handlers_meta.go` |
+| `create` | 创建集合（惰性） | `handlers_meta.go` |
+| `drop` | 删除集合（文档 + 索引） | `handlers_meta.go` |
 | `createIndexes` | 创建二级索引 | `handlers_index.go` |
 | `listIndexes` | 列出集合索引 | `handlers_index.go` |
 | `dropIndexes` | 删除索引（支持 `*` 全删） | `handlers_index.go` |
@@ -634,6 +641,7 @@ println(count)
 | `$count` | 统计数量，输出单个 `{<name>: <count>}` 文档 |
 | `$group` | 按 `_id` 表达式分组，支持累加器 `$sum` / `$avg` / `$min` / `$max` / `$first` / `$last` / `$push` |
 | `$unwind` | 展开数组字段，每个元素生成一条独立文档，保留其余字段 |
+| `$addFields` / `$set` | 计算表达式并合并为新字段（保留原字段，不裁剪） |
 | `$lookup` | 与**同库**另一集合做等值左外连接，匹配结果以数组写入指定字段 |
 
 `$group` 的 `_id` 可为 `null`（全部归一组）、字段引用（`"$field"`）或常量；累加器实参同样支持字段引用与常量（如 `{$sum: 1}` 用于计数）。
@@ -811,6 +819,19 @@ MongoDB 约定 explain 以被包裹命令的形式下发。当前支持内层 `f
 // 响应：{ numIndexesBefore: 0, numIndexesAfter: 2, ok: 1.0 }
 ```
 
+**TTL 索引（自动过期）：** 单字段索引携带 `expireAfterSeconds` 即为 TTL 索引，
+后台回收器周期性删除「时间字段值 + expireAfterSeconds < now」的文档（字段需为
+时间类型；缺失或非时间类型的文档不过期）。
+
+```javascript
+{
+  createIndexes: "sessions",
+  indexes: [ { key: { createdAt: 1 }, name: "ttl", expireAfterSeconds: 3600 } ],
+  $db: "testdb"
+}
+// listIndexes 会在该索引上返回 expireAfterSeconds 字段。
+```
+
 **listIndexes：** 以 `cursor.firstBatch` 返回索引定义。
 
 ```javascript
@@ -974,6 +995,11 @@ godb 支持以下查询操作符，用于构建过滤条件。所有操作符均
 |--------|------|------|
 | `$exists` | 字段是否存在 | `{email: {$exists: true}}` |
 | `$regex` | 正则表达式匹配 | `{name: {$regex: "^A"}}` |
+| `$size` | 数组长度等于 n | `{tags: {$size: 3}}` |
+| `$all` | 数组包含全部给定元素 | `{tags: {$all: ["go", "db"]}}` |
+| `$mod` | 字段值对 divisor 取模等于 remainder | `{n: {$mod: [4, 0]}}` |
+| `$type` | 字段值的 BSON 类型别名匹配 | `{n: {$type: "double"}}` |
+| `$elemMatch` | 数组中存在元素满足子条件 | `{scores: {$elemMatch: {$gt: 50, $lt: 80}}}` |
 
 ### 隐式相等
 
@@ -1018,6 +1044,14 @@ godb 支持以下更新操作符，所有操作符均在 `internal/engine/crud.g
 | `$set` | 设置字段值（字段不存在则创建） | `{$set: {name: "Alice", age: 30}}` |
 | `$unset` | 删除字段 | `{$unset: {temp_field: ""}}` |
 | `$inc` | 对数字字段自增（支持负数自减） | `{$inc: {age: 1, score: -5}}` |
+| `$mul` | 对数字字段相乘（字段缺失结果为 0） | `{$mul: {price: 1.1}}` |
+| `$min` | 仅当给定值更小时更新 | `{$min: {low: 5}}` |
+| `$max` | 仅当给定值更大时更新 | `{$max: {high: 100}}` |
+| `$rename` | 字段重命名 | `{$rename: {old: "new"}}` |
+| `$push` | 向数组尾部追加元素 | `{$push: {tags: "go"}}` |
+| `$pull` | 从数组移除匹配元素 | `{$pull: {tags: "go"}}` |
+| `$pop` | 移除数组首(-1)/尾(1)元素 | `{$pop: {tags: 1}}` |
+| `$addToSet` | 仅当不存在时向数组追加 | `{$addToSet: {tags: "go"}}` |
 
 ### 整体替换
 
@@ -1203,7 +1237,8 @@ main().catch(console.error);
 
 - 二级索引仅支持内存态：单字段索引支持等值与范围命中，复合索引仅支持等值命中（见上文说明）；
 - 聚合管道为内存执行（无外部溢写），暂不支持 `$facet`/`$graphLookup` 等阶段；
-- 不支持多文档事务；
+- 不支持多文档事务（InsertMany/bulkWrite 失败不回滚）；
 - 命令级鉴权（RBAC）已实现为可选能力（`auth_enable`），暂不支持细粒度库/集合级权限与分片；
+- TTL 自动过期已支持（单字段时间索引 + 后台回收），暂不支持 Schema 校验与变更流（Change Stream）；
 - 单文档最大 16MB（BSON 限制）；
 - 大结果集游标为快照语义，占用与结果规模成正比的内存。

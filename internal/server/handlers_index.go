@@ -41,6 +41,16 @@ func (s *Server) handleCreateIndexes(ctx *commandContext) bson.D {
 		if name == "" {
 			name = defaultIndexName(keys)
 		}
+		// TTL 索引：指定 expireAfterSeconds 时创建 TTL 索引（仅单字段）。
+		if exp, isTTL := ttlSeconds(spec["expireAfterSeconds"]); isTTL {
+			if len(keys) != 1 {
+				return errorResponse(errs.New(errs.CodeBadValue, "TTL 索引仅支持单字段"))
+			}
+			if err := collection.CreateTTLIndex(name, keys[0], exp); err != nil {
+				return errorResponse(err)
+			}
+			continue
+		}
 		if err := collection.CreateIndex(name, keys); err != nil {
 			return errorResponse(err)
 		}
@@ -74,6 +84,11 @@ func (s *Server) handleListIndexes(ctx *commandContext) bson.D {
 			{Key: "key", Value: keyDoc},
 			{Key: "name", Value: info.Name},
 		})
+		if info.ExpireAfter > 0 {
+			// TTL 索引附带 expireAfterSeconds 字段（与 MongoDB 一致）。
+			last := batch[len(batch)-1].(bson.D)
+			batch[len(batch)-1] = append(last, bson.E{Key: "expireAfterSeconds", Value: int32(info.ExpireAfter)})
+		}
 	}
 	return bson.D{
 		{Key: "cursor", Value: bson.D{
@@ -151,4 +166,13 @@ func defaultIndexName(keys []engine.IndexKey) string {
 		}
 	}
 	return name
+}
+
+// ttlSeconds 从 expireAfterSeconds 字段提取过期秒数（正整数），返回值与是否合法。
+func ttlSeconds(v any) (int, bool) {
+	n := intFromCommand(v)
+	if n <= 0 {
+		return 0, false
+	}
+	return n, true
 }

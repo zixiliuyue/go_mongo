@@ -37,6 +37,31 @@ func typeOrder(v any) int {
 	}
 }
 
+// bsonTypeName 返回某个值的 BSON 类型别名（小写），供 $type 操作符使用。
+// 类型列表与 MongoDB 官方 $type 字符串别名对齐。
+func bsonTypeName(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case string:
+		return "string"
+	case bool:
+		return "bool"
+	case int32, int64, int, float64:
+		return "double" // $type 在 MongoDB 中将所有数字类型视为 "double"（BSON type 1）
+	case primitive.ObjectID:
+		return "objectId"
+	case primitive.DateTime:
+		return "date"
+	case primitive.M, primitive.D, map[string]any:
+		return "object"
+	case primitive.A, []any:
+		return "array"
+	default:
+		return "undefined"
+	}
+}
+
 // toFloat 尝试将数字类型统一转换为 float64，返回值与是否为数字的标志。
 // 统一为 float64 便于跨 int/int64/float64 做数值比较。
 func toFloat(v any) (float64, bool) {

@@ -32,9 +32,10 @@ type IndexKey struct {
 
 // index 是单个二级索引的内存结构。
 type index struct {
-	name    string              // 索引名
-	keys    []IndexKey          // 索引字段（有序，复合索引按此顺序取值编码）
-	buckets map[string][]string // 编码后的字段值 -> 文档存储 key（字符串形式）集合
+	name        string              // 索引名
+	keys        []IndexKey          // 索引字段（有序，复合索引按此顺序取值编码）
+	buckets     map[string][]string // 编码后的字段值 -> 文档存储 key（字符串形式）集合
+	expireAfter int                 // TTL 过期秒数；>0 表示这是一个 TTL 索引（仅单字段有效）
 }
 
 // newIndex 创建一个空索引。
@@ -104,12 +105,16 @@ func newIndexManager(store Store) *indexManager {
 // create 在指定命名空间创建索引；若同名索引已存在则视为幂等成功（不重复回填）。
 // backfill 用于遍历现有文档完成回填，由调用方提供（避免 indexManager 反向依赖 Collection）。
 // persist 为 true 时将索引目录写入存储（重启后可恢复）；从磁盘重建时应传 false。
-func (m *indexManager) create(ns, name string, keys []IndexKey, persist bool, backfill func(add func(doc bson.M, key string)) error) error {
+// expireAfter>0 时该索引为 TTL 索引（仅对单字段索引生效）。
+func (m *indexManager) create(ns, name string, keys []IndexKey, expireAfter int, persist bool, backfill func(add func(doc bson.M, key string)) error) error {
 	if name == "" {
 		return errs.New(errs.CodeBadValue, "索引名不能为空")
 	}
 	if len(keys) == 0 {
 		return errs.New(errs.CodeBadValue, "索引至少需要一个字段")
+	}
+	if expireAfter > 0 && len(keys) != 1 {
+		return errs.New(errs.CodeBadValue, "TTL 索引仅支持单字段")
 	}
 
 	m.mu.Lock()
@@ -125,6 +130,7 @@ func (m *indexManager) create(ns, name string, keys []IndexKey, persist bool, ba
 	}
 
 	idx := newIndex(name, keys)
+	idx.expireAfter = expireAfter
 	// 回填现有文档。
 	if backfill != nil {
 		if err := backfill(idx.add); err != nil {
@@ -133,7 +139,7 @@ func (m *indexManager) create(ns, name string, keys []IndexKey, persist bool, ba
 	}
 	// 先持久化目录，成功后再登记到内存，保证内存与磁盘一致。
 	if persist {
-		if err := persistCatalog(m.store, catalogEntry{NS: ns, Name: name, Keys: keys}); err != nil {
+		if err := persistCatalog(m.store, catalogEntry{NS: ns, Name: name, Keys: keys, ExpireAfter: expireAfter}); err != nil {
 			return err
 		}
 	}
@@ -284,14 +290,21 @@ func equalityValue(v any) (any, bool) {
 
 // IndexInfo 描述一个索引的对外元信息（用于 listIndexes）。
 type IndexInfo struct {
-	Name string     // 索引名
-	Keys []IndexKey // 索引字段定义
+	Name        string     // 索引名
+	Keys        []IndexKey // 索引字段定义
+	ExpireAfter int        // TTL 过期秒数；>0 表示 TTL 索引
 }
 
 // CreateIndex 在集合上创建一个二级索引，并回填现有文档。
 // 同名索引已存在时为幂等成功。索引目录会持久化到存储，进程重启后自动恢复。
 func (c *Collection) CreateIndex(name string, keys []IndexKey) error {
-	return c.engine.indexes.create(c.namespace, name, keys, true, c.backfillIndex)
+	return c.engine.indexes.create(c.namespace, name, keys, 0, true, c.backfillIndex)
+}
+
+// CreateTTLIndex 在集合上创建一个 TTL 索引（单字段），expireAfter 为过期秒数。
+// 后台回收器会周期性删除“索引字段时间值 + expireAfter < now”的文档。
+func (c *Collection) CreateTTLIndex(name string, key IndexKey, expireAfter int) error {
+	return c.engine.indexes.create(c.namespace, name, []IndexKey{key}, expireAfter, true, c.backfillIndex)
 }
 
 // backfillIndex 遍历集合现有文档，逐一加入索引（供创建与重建复用）。
@@ -320,7 +333,7 @@ func (c *Collection) ListIndexes() []IndexInfo {
 	idxs := c.engine.indexes.list(c.namespace)
 	out := make([]IndexInfo, 0, len(idxs))
 	for _, idx := range idxs {
-		out = append(out, IndexInfo{Name: idx.name, Keys: idx.keys})
+		out = append(out, IndexInfo{Name: idx.name, Keys: idx.keys, ExpireAfter: idx.expireAfter})
 	}
 	return out
 }

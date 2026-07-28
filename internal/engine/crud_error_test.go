@@ -27,7 +27,7 @@ func TestDeleteInvalidFilter(t *testing.T) {
 func TestUpdateUnknownOperator(t *testing.T) {
 	c := newTestCollection(t)
 	c.InsertOne(bson.M{"_id": "1", "v": 1})
-	if _, err := c.UpdateOne(bson.M{"_id": "1"}, bson.M{"$mul": bson.M{"v": 2}}); err == nil {
+	if _, err := c.UpdateOne(bson.M{"_id": "1"}, bson.M{"$bogus": bson.M{"v": 2}}); err == nil {
 		t.Error("期望不支持的更新操作符报错")
 	}
 }

@@ -195,3 +195,126 @@ func (o *regexOp) match(v any) bool {
 	return o.re.MatchString(s)
 }
 func (o *regexOp) matchMissing() bool { return false }
+
+// modOp 实现 $mod：字段（数字）对 divisor 取模等于 remainder。
+type modOp struct {
+	divisor   float64
+	remainder float64
+}
+
+func (o *modOp) match(v any) bool {
+	f, ok := toFloat(v)
+	if !ok {
+		return false
+	}
+	// 以整数取模语义比较（MongoDB $mod 按整除处理）。
+	return int64(f)%int64(o.divisor) == int64(o.remainder)
+}
+func (o *modOp) matchMissing() bool { return false }
+
+// typeOp 实现 $type：判断值的 BSON 类型别名是否匹配。
+type typeOp struct{ typeName string }
+
+func (o *typeOp) match(v any) bool { return bsonTypeName(v) == o.typeName }
+func (o *typeOp) matchMissing() bool {
+	// 缺失字段等价于 null；仅当查询 null 类型时匹配。
+	return o.typeName == "null"
+}
+
+// ---------------- 数组结构条件节点 ----------------
+
+// sizeCond 实现 $size：字段必须是数组且长度恰为 size。
+type sizeCond struct {
+	field string
+	size  int
+}
+
+func (c *sizeCond) match(doc any) bool {
+	values, found := resolveField(doc, c.field)
+	if !found {
+		return false
+	}
+	for _, v := range values {
+		if arr, ok := toSlice(v); ok && len(arr) == c.size {
+			return true
+		}
+	}
+	return false
+}
+
+// allCondField 实现 $all：字段数组必须包含 values 中的每一个元素。
+type allCondField struct {
+	field  string
+	values []any
+}
+
+func (c *allCondField) match(doc any) bool {
+	values, found := resolveField(doc, c.field)
+	if !found {
+		return false
+	}
+	// 收集字段上的所有候选元素（数组展开为元素集合，标量视为单元素）。
+	var candidates []any
+	for _, v := range values {
+		if arr, ok := toSlice(v); ok {
+			candidates = append(candidates, arr...)
+		} else {
+			candidates = append(candidates, v)
+		}
+	}
+	// values 中的每个目标都必须在候选集合中出现。
+	for _, target := range c.values {
+		hit := false
+		for _, cand := range candidates {
+			if equalValue(cand, target) {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			return false
+		}
+	}
+	return true
+}
+
+// elemMatchCond 实现 $elemMatch：字段数组中至少存在一个元素满足子条件。
+// elemOps 非空时对元素“自身”施加值操作符（形如 {$gt:1}）；
+// subDoc 非空时把元素当作子文档施加字段条件（形如 {a:1,b:{$gt:2}}）。
+type elemMatchCond struct {
+	field   string
+	elemOps []valueOp
+	subDoc  condition
+}
+
+func (c *elemMatchCond) match(doc any) bool {
+	values, found := resolveField(doc, c.field)
+	if !found {
+		return false
+	}
+	for _, v := range values {
+		arr, ok := toSlice(v)
+		if !ok {
+			continue
+		}
+		for _, elem := range arr {
+			if c.elemMatches(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// elemMatches 判断单个数组元素是否满足 $elemMatch 子条件。
+func (c *elemMatchCond) elemMatches(elem any) bool {
+	if c.subDoc != nil {
+		return c.subDoc.match(elem)
+	}
+	for _, op := range c.elemOps {
+		if !op.match(elem) {
+			return false
+		}
+	}
+	return len(c.elemOps) > 0
+}

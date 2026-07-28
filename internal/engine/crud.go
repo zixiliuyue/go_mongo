@@ -326,8 +326,12 @@ func applyUpdate(doc, update bson.M) error {
 //   - $set: 设置字段值
 //   - $unset: 删除字段
 //   - $inc: 数值自增
+//   - $mul: 数值相乘
+//   - $min/$max: 取较小/较大值
+//   - $rename: 字段重命名
 //   - $push: 向数组字段尾部追加元素
 //   - $pull: 从数组中移除匹配的元素
+//   - $pop: 移除数组首/尾元素
 //   - $addToSet: 仅当元素不存在时向数组追加
 func applyUpdateOperator(doc bson.M, op string, fields bson.M) error {
 	switch op {
@@ -369,8 +373,114 @@ func applyUpdateOperator(doc bson.M, op string, fields bson.M) error {
 				return err
 			}
 		}
+	case "$mul":
+		// $mul: 将字段值乘以给定数字。字段不存在时按 0 处理（结果为 0）。
+		for k, v := range fields {
+			if err := mulField(doc, k, v); err != nil {
+				return err
+			}
+		}
+	case "$min":
+		// $min: 仅当给定值小于当前值时更新；字段不存在时直接设置。
+		for k, v := range fields {
+			applyMinMax(doc, k, v, true)
+		}
+	case "$max":
+		// $max: 仅当给定值大于当前值时更新；字段不存在时直接设置。
+		for k, v := range fields {
+			applyMinMax(doc, k, v, false)
+		}
+	case "$rename":
+		// $rename: 将字段重命名。值为新字段名（字符串）。
+		for k, v := range fields {
+			if err := renameField(doc, k, v); err != nil {
+				return err
+			}
+		}
+	case "$pop":
+		// $pop: 从数组移除首元素（值为 -1）或尾元素（值为 1）。
+		for k, v := range fields {
+			if err := popFromArray(doc, k, v); err != nil {
+				return err
+			}
+		}
 	default:
 		return errs.Newf(errs.CodeBadValue, "不支持的更新操作符: %s", op)
+	}
+	return nil
+}
+
+// mulField 将文档字段值乘以 factor。字段不存在时结果为 0（MongoDB 语义）。
+func mulField(doc bson.M, key string, factor any) error {
+	f, ok := toNumber(factor)
+	if !ok {
+		return errs.Newf(errs.CodeTypeMismatch, "$mul 的乘数必须是数字: %s", key)
+	}
+	cur, exists := doc[key]
+	if !exists {
+		doc[key] = float64(0)
+		return nil
+	}
+	c, ok := toNumber(cur)
+	if !ok {
+		return errs.Newf(errs.CodeTypeMismatch, "$mul 目标字段不是数字: %s", key)
+	}
+	doc[key] = c * f
+	return nil
+}
+
+// applyMinMax 实现 $min/$max：wantMin 为 true 时取较小值，否则取较大值。
+// 字段不存在时直接设置为给定值；比较复用 BSON 排序规则。
+func applyMinMax(doc bson.M, key string, val any, wantMin bool) {
+	cur, exists := doc[key]
+	if !exists {
+		doc[key] = val
+		return
+	}
+	cmp := query.CompareValues(val, cur)
+	if (wantMin && cmp < 0) || (!wantMin && cmp > 0) {
+		doc[key] = val
+	}
+}
+
+// renameField 将 oldKey 字段重命名为 newName（值必须是字符串）。
+// 源字段不存在时不做任何操作（MongoDB 语义）。
+func renameField(doc bson.M, oldKey string, newName any) error {
+	name, ok := newName.(string)
+	if !ok || name == "" {
+		return errs.Newf(errs.CodeBadValue, "$rename 的目标字段名必须是非空字符串: %s", oldKey)
+	}
+	v, exists := doc[oldKey]
+	if !exists {
+		return nil
+	}
+	delete(doc, oldKey)
+	doc[name] = v
+	return nil
+}
+
+// popFromArray 从数组字段移除一个元素：dir=-1 移除首元素，dir=1 移除尾元素。
+// 字段不存在时不做操作；字段存在但非数组返回类型错误。
+func popFromArray(doc bson.M, key string, dir any) error {
+	d := intFromAny(dir)
+	if d != 1 && d != -1 {
+		return errs.Newf(errs.CodeBadValue, "$pop 的值必须是 1 或 -1: %s", key)
+	}
+	existing, exists := doc[key]
+	if !exists {
+		return nil
+	}
+	arr, ok := toSlice(existing)
+	if !ok {
+		return errs.Newf(errs.CodeTypeMismatch, "$pop 目标字段不是数组: %s", key)
+	}
+	if len(arr) == 0 {
+		return nil
+	}
+	if d == -1 {
+		doc[key] = arr[1:]
+	} else {
+		doc[key] = arr[:len(arr)-1]
 	}
 	return nil
 }

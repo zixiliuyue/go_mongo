@@ -281,7 +281,7 @@ func TestBulkWriteBadUpdateOperator(t *testing.T) {
 	c := newTestCollection(t)
 	c.InsertOne(bson.M{"_id": 1})
 	if _, err := c.BulkWrite([]BulkOp{
-		{Type: BulkUpdateOne, Filter: bson.M{"_id": 1}, Update: bson.M{"$mul": bson.M{"v": 2}}},
+		{Type: BulkUpdateOne, Filter: bson.M{"_id": 1}, Update: bson.M{"$bogus": bson.M{"v": 2}}},
 	}, true); err == nil {
 		t.Error("不支持的更新操作符应报错")
 	}

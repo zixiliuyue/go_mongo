@@ -26,9 +26,10 @@ var catalogPrefix = []byte("\x00__godb_index_catalog__\x00")
 
 // catalogEntry 是持久化到存储中的单条索引目录记录。
 type catalogEntry struct {
-	NS   string     `bson:"ns"`   // 命名空间 "db.coll"
-	Name string     `bson:"name"` // 索引名
-	Keys []IndexKey `bson:"keys"` // 索引字段定义（有序）
+	NS          string     `bson:"ns"`          // 命名空间 "db.coll"
+	Name        string     `bson:"name"`        // 索引名
+	Keys        []IndexKey `bson:"keys"`        // 索引字段定义（有序）
+	ExpireAfter int        `bson:"expireAfter"` // TTL 过期秒数（0 表示非 TTL）
 }
 
 // catalogKey 构造某个索引在 catalog 中的存储 key：前缀 + ns + \x00 + name。
