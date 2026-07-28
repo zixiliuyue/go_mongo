@@ -115,23 +115,26 @@ func sortDocuments(docs []bson.M, sortFields []SortField) {
 		return
 	}
 	sort.SliceStable(docs, func(i, j int) bool {
-		for _, sf := range sortFields {
-			// 取两个文档在该排序字段上的值（缺失时为 nil）。
-			vi := docs[i][sf.Field]
-			vj := docs[j][sf.Field]
-			cmp := query.CompareValues(vi, vj)
-			if cmp == 0 {
-				continue // 当前字段相等，比较下一个排序字段
-			}
-			// 升序时 cmp<0 表示 i 应排在 j 前；降序时反之。
-			if sf.Order == 1 {
-				return cmp < 0
-			}
-			return cmp > 0
-		}
-		// 所有排序字段均相等：维持原顺序。
-		return false
+		return compareDocs(docs[i], docs[j], sortFields) < 0
 	})
+}
+
+// compareDocs 按多级排序键比较两个文档：返回 <0 表示 a 应排在 b 前，
+// >0 表示应排在其后，0 表示在所有排序键上均相等。
+// 缺失字段视为 nil，nil 在 BSON 排序中序号最小（排在最前）。
+// 内存排序与外部归并排序共用此函数，保证两种路径结果一致。
+func compareDocs(a, b bson.M, sortFields []SortField) int {
+	for _, sf := range sortFields {
+		cmp := query.CompareValues(a[sf.Field], b[sf.Field])
+		if cmp == 0 {
+			continue
+		}
+		if sf.Order == 1 {
+			return cmp
+		}
+		return -cmp // 降序取反
+	}
+	return 0
 }
 
 // FindOptions 承载 find 查询的完整可选参数，统一 filter/sort/skip/limit/projection。

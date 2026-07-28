@@ -11,9 +11,12 @@
 //   - $group:   按 _id 表达式分组聚合，支持 $sum/$avg/$min/$max/$first/$last/$push 累加器
 //   - $unwind:  将数组字段展开为多条文档，保留其余字段
 //   - $lookup:  与同库另一集合做等值关联，结果以数组写入指定字段
+//   - $bucket:  按边界将文档分桶聚合
+//   - $facet:   在同一输入上并行执行多个子管道，输出各自结果数组
+//   - $graphLookup: 图式递归关联（同库），沿字段链迭代查找并汇总
 //
 // 设计上以文档切片在阶段间流转（内存执行）。适合中小规模数据集；
-// 大数据集的外部排序/溢写不在本实现范围内。
+// $sort 在超过阈值时启用外部排序溢写（临时文件归并），避免大结果集撑爆内存。
 package engine
 
 import (
@@ -109,6 +112,12 @@ func (ctx *aggContext) applyStage(docs []bson.M, stage bson.M) ([]bson.M, error)
 		return stageAddFields(docs, spec)
 	case "$lookup":
 		return ctx.stageLookup(docs, spec)
+	case "$bucket":
+		return stageBucket(docs, spec)
+	case "$facet":
+		return ctx.stageFacet(docs, spec)
+	case "$graphLookup":
+		return ctx.stageGraphLookup(docs, spec)
 	default:
 		return nil, errs.Newf(errs.CodeBadValue, "不支持的聚合阶段: %s", name)
 	}
@@ -180,17 +189,14 @@ func isExpressionProjection(spec bson.M) bool {
 	return false
 }
 
-// stageSort 实现 $sort：复用多级稳定排序。
+// stageSort 实现 $sort：复用多级稳定排序；大结果集自动切换外部归并排序溢写。
 func stageSort(docs []bson.M, spec any) ([]bson.M, error) {
 	fields, err := sortFieldsFromSpec(spec)
 	if err != nil {
 		return nil, err
 	}
-	// 拷贝一份再排序，避免影响上游切片语义。
-	out := make([]bson.M, len(docs))
-	copy(out, docs)
-	sortDocuments(out, fields)
-	return out, nil
+	// 数据量超阈值时走外部排序溢写，避免大结果集撑爆内存。
+	return sortMaybeSpill(docs, fields)
 }
 
 // sortFieldsFromSpec 将 $sort 规格解析为排序字段列表，保持 bson.D 的键顺序。
