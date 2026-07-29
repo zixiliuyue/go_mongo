@@ -3,13 +3,22 @@
 # 说明：Windows 下建议使用 Git Bash 或安装 GNU Make 运行本文件。
 
 # ---- 可配置变量 ----
-BINARY      := godb-server            # 可执行文件名
-BIN_DIR     := bin                    # 构建产物目录
-PKG         := ./...                  # 参与构建/测试的包
-MAIN        := ./cmd/server           # 主程序入口
-COVER_FILE  := coverage.out           # 覆盖率数据文件
-COVER_HTML  := coverage.html          # 覆盖率 HTML 报告
-CONFIG      := configs/config.yaml    # 默认配置文件
+# 注意：Make 会把 `:=` 赋值行中井号前的空白一并计入变量值，
+# 因此这些变量的注释单独放在各自上一行，避免行尾空白污染路径。
+# 可执行文件名
+BINARY      := godb-server
+# 构建产物目录
+BIN_DIR     := bin
+# 参与构建/测试的包
+PKG         := ./...
+# 主程序入口
+MAIN        := ./cmd/server
+# 覆盖率数据文件
+COVER_FILE  := coverage.out
+# 覆盖率 HTML 报告
+COVER_HTML  := coverage.html
+# 默认配置文件
+CONFIG      := configs/config.yaml
 
 # 根据操作系统决定可执行文件后缀。
 ifeq ($(OS),Windows_NT)

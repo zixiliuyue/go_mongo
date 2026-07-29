@@ -52,6 +52,11 @@ type Engine struct {
 	store   Store
 	metrics *metrics.Metrics
 	indexes *indexManager
+	oplog   *oplog // 内存操作日志；nil 表示未启用（变更流/复制依赖它）
+
+	// role 是节点的复制角色（primary/secondary），以原子方式读写。
+	// 默认 0 = RolePrimary，保持单机既有“可写”行为。
+	role int32
 
 	// writeMu 用于将“读-改-写”复合操作（findAndModify、bulkWrite 单条操作）
 	// 串行化，保证其相对于其他复合写操作的原子性。底层存储自身对单次
@@ -67,6 +72,8 @@ func New(store Store, m *metrics.Metrics) *Engine {
 		m = metrics.New()
 	}
 	e := &Engine{store: store, metrics: m, indexes: newIndexManager(store)}
+	// 默认启用内存 oplog：变更流（建议3）与主从复制（建议7）依赖它按序消费写事件。
+	e.EnableOplog(0)
 	// 尽力重建索引；加载失败不阻断引擎启动，仅退化为无二级索引（查询回退全扫描）。
 	_ = e.rebuildIndexes()
 	return e
@@ -161,6 +168,12 @@ func (c *Collection) InsertOne(doc bson.M) (any, error) {
 	defer func() { c.engine.metrics.Observe(time.Since(start)) }()
 	c.engine.metrics.IncOp(metrics.OpInsert)
 
+	// 从节点只读：拒绝客户端直接写入。
+	if err := c.engine.checkWritable(); err != nil {
+		c.engine.metrics.IncError()
+		return nil, err
+	}
+
 	id := ensureID(doc)
 	idb, err := idBytes(id)
 	if err != nil {
@@ -186,6 +199,8 @@ func (c *Collection) InsertOne(doc bson.M) (any, error) {
 	}
 	// 维护该集合上的二级索引。
 	c.engine.indexes.onInsert(c.namespace, doc, string(key))
+	// 记录变更事件（供变更流/复制消费）。
+	c.engine.recordOplog(opInsert, c.namespace, deepCopyDoc(doc))
 	return id, nil
 }
 

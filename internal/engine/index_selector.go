@@ -69,6 +69,11 @@ func (m *indexManager) selectPlan(ns string, filter bson.M, sortFields []SortFie
 		return p
 	}
 
+	// 3.5) 复合索引范围前缀命中：前缀字段等值 + 末位字段范围。
+	if p, ok := m.compoundRangePlan(nsIdx, filter); ok {
+		return p
+	}
+
 	// 4) sort 命中：过滤条件为空、且排序键匹配某单字段索引前缀时，借索引顺序免排序。
 	if len(filter) == 0 && len(sortFields) > 0 {
 		if p, ok := m.sortPlan(nsIdx, sortFields); ok {

@@ -63,6 +63,15 @@ func run(configPath string) error {
 	m := metrics.New()
 	eng := engine.New(store, m)
 
+	// 若配置了 oplog 持久化，则将 oplog 事件落盘（支持变更流/复制断点续读与崩溃恢复）。
+	if cfg.Storage.PersistOplog {
+		if err := eng.EnableOplogPersistent(cfg.Storage.DataDir, 0); err != nil {
+			return fmt.Errorf("启用持久化 oplog 失败: %w", err)
+		}
+		log.Info("已启用持久化 oplog", "dir", cfg.Storage.DataDir)
+		defer func() { _ = eng.CloseOplog() }()
+	}
+
 	// 若配置了 TLS，加载证书并创建 TLS 配置。
 	var tlsConfig *tls.Config
 	if cfg.Server.TLSEnable {

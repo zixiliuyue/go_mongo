@@ -118,6 +118,14 @@ func (ctx *aggContext) applyStage(docs []bson.M, stage bson.M) ([]bson.M, error)
 		return ctx.stageFacet(docs, spec)
 	case "$graphLookup":
 		return ctx.stageGraphLookup(docs, spec)
+	case "$replaceRoot":
+		return stageReplaceRoot(docs, spec)
+	case "$replaceWith":
+		return stageReplaceWith(docs, spec)
+	case "$out":
+		return ctx.stageOut(docs, spec)
+	case "$merge":
+		return ctx.stageMerge(docs, spec)
 	default:
 		return nil, errs.Newf(errs.CodeBadValue, "不支持的聚合阶段: %s", name)
 	}

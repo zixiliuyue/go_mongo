@@ -31,6 +31,17 @@ type cursor struct {
 	docs       []bson.M  // 结果快照（含首批已下发部分）
 	pos        int       // 下一批的起始下标
 	lastaccess time.Time // 最近一次访问时间，用于空闲过期回收
+
+	// ---- 变更流（change stream）长驻游标字段 ----
+	watch     bool             // 是否为变更流长驻游标
+	watchNS   string           // 变更流命名空间过滤（""/"db."/"db.coll"）
+	lastToken int64            // 上次已下发事件的 resumeToken（opTime）
+	engine    *changeStreamSrc // 变更事件来源
+}
+
+// changeStreamSrc 抽象变更流游标所需的事件拉取能力，便于解耦与测试。
+type changeStreamSrc struct {
+	watch func(nsFilter string, after int64) []bson.M
 }
 
 // cursorManager 管理服务端所有活跃游标，并发安全。
@@ -89,6 +100,68 @@ func (m *cursorManager) nextBatch(id int64, batchSize int) (batch []bson.M, exha
 		exhausted = true
 	}
 	return batch, exhausted, true
+}
+
+// registerWatch 为变更流创建一个长驻游标，从 startToken（opTime）之后开始订阅。
+// src 提供按命名空间过滤、按 token 增量拉取的能力。
+func (m *cursorManager) registerWatch(ns, watchNS string, startToken int64, src *changeStreamSrc) int64 {
+	id := atomic.AddInt64(&m.nextID, 1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cursors[id] = &cursor{
+		id:         id,
+		ns:         ns,
+		watch:      true,
+		watchNS:    watchNS,
+		lastToken:  startToken,
+		engine:     src,
+		lastaccess: time.Now(),
+	}
+	return id
+}
+
+// nextWatchBatch 从变更流长驻游标拉取自上次以来的新事件。
+// 变更流游标永不“耗尽”（exhausted 恒为 false，cursor.id 保持非零），
+// 无新事件时返回空批次；不存在的游标返回 ok=false。
+func (m *cursorManager) nextWatchBatch(id int64, batchSize int) (batch []bson.M, ok bool) {
+	if batchSize <= 0 {
+		batchSize = defaultBatchSize
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	c, exists := m.cursors[id]
+	if !exists || !c.watch {
+		return nil, false
+	}
+	events := c.engine.watch(c.watchNS, c.lastToken)
+	if len(events) > batchSize {
+		events = events[:batchSize]
+	}
+	// 推进 lastToken 到本批最后一个事件的 resumeToken。
+	for _, ev := range events {
+		if tok, ok := resumeTokenOf(ev); ok {
+			c.lastToken = tok
+		}
+	}
+	c.lastaccess = time.Now()
+	return events, true
+}
+
+// resumeTokenOf 从变更事件文档中提取 resumeToken（_id._data 中的 opTime）。
+func resumeTokenOf(ev bson.M) (int64, bool) {
+	idm, ok := ev["_id"].(bson.M)
+	if !ok {
+		return 0, false
+	}
+	switch v := idm["_data"].(type) {
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	default:
+		return 0, false
+	}
 }
 
 // kill 删除指定 id 的游标，返回是否确有该游标被删除。

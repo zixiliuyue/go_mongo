@@ -35,6 +35,10 @@ type Server struct {
 
 	cursors *cursorManager // 服务端游标管理器，支持 find/getMore 分页
 
+	txns *txnManager // 多文档事务管理器，按会话 lsid 绑定活跃事务
+
+	prof *profiler // 慢查询分析器（system.profile）
+
 	users    *userStore           // 用户与 SCRAM 凭据存储
 	sessions *auth.SessionManager // 认证会话/令牌管理
 	authConv *authConvManager     // 进行中的 SCRAM 会话状态机管理
@@ -67,6 +71,8 @@ func New(opts Options) *Server {
 		tlsConfig:   opts.TLSConfig,
 		authEnabled: opts.AuthEnabled,
 		cursors:     newCursorManager(),
+		txns:        newTxnManager(),
+		prof:        newProfiler(),
 		users:       newUserStore(opts.Engine),
 		sessions:    auth.NewSessionManager(auth.DefaultSessionTTL),
 		authConv:    newAuthConvManager(),

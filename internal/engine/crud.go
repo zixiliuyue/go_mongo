@@ -249,6 +249,12 @@ func (c *Collection) update(filter, update bson.M, onlyOne bool) (int, error) {
 	defer func() { c.engine.metrics.Observe(time.Since(start)) }()
 	c.engine.metrics.IncOp(metrics.OpUpdate)
 
+	// 从节点只读：拒绝客户端直接写入。
+	if err := c.engine.checkWritable(); err != nil {
+		c.engine.metrics.IncError()
+		return 0, err
+	}
+
 	matcher, err := compileFilter(filter)
 	if err != nil {
 		c.engine.metrics.IncError()
@@ -285,6 +291,8 @@ func (c *Collection) update(filter, update bson.M, onlyOne bool) (int, error) {
 		}
 		// 维护二级索引：移除旧值、加入新值。
 		c.engine.indexes.onUpdate(c.namespace, oldDoc, doc, string(keys[i]))
+		// 记录变更事件（供变更流/复制消费）。
+		c.engine.recordOplog(opUpdate, c.namespace, deepCopyDoc(doc))
 		modified++
 	}
 	return modified, nil
@@ -690,6 +698,12 @@ func (c *Collection) delete(filter bson.M, onlyOne bool) (int, error) {
 	defer func() { c.engine.metrics.Observe(time.Since(start)) }()
 	c.engine.metrics.IncOp(metrics.OpDelete)
 
+	// 从节点只读：拒绝客户端直接写入。
+	if err := c.engine.checkWritable(); err != nil {
+		c.engine.metrics.IncError()
+		return 0, err
+	}
+
 	matcher, err := compileFilter(filter)
 	if err != nil {
 		c.engine.metrics.IncError()
@@ -713,6 +727,8 @@ func (c *Collection) delete(filter bson.M, onlyOne bool) (int, error) {
 		}
 		// 维护二级索引：从索引中移除被删文档。
 		c.engine.indexes.onDelete(c.namespace, docs[i], string(key))
+		// 记录变更事件（供变更流/复制消费）。
+		c.engine.recordOplog(opDelete, c.namespace, deepCopyDoc(docs[i]))
 		deleted++
 	}
 	return deleted, nil

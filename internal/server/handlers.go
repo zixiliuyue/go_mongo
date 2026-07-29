@@ -129,6 +129,11 @@ func (s *Server) handleFind(ctx *commandContext) bson.D {
 	coll, _ := firstKey(ctx.command)
 	collName, _ := lookup(ctx.command, coll).(string)
 
+	// system.profile 是虚拟集合：从分析器内存缓冲读取慢查询记录。
+	if collName == "system.profile" {
+		return s.handleFindProfile(ctx)
+	}
+
 	filter, ok := toBSONM(lookup(ctx.command, "filter"))
 	if !ok {
 		return errorResponse(errs.New(errs.CodeBadValue, "filter 必须是文档"))
@@ -210,6 +215,22 @@ func (s *Server) handleGetMore(ctx *commandContext) bson.D {
 	cursorID := int64FromCommand(lookup(ctx.command, "getMore"))
 	collName, _ := lookup(ctx.command, "collection").(string)
 	batchSize := batchSizeFromCommand(lookup(ctx.command, "batchSize"))
+
+	// 变更流长驻游标：增量拉取新事件，永不耗尽（cursor.id 保持非零）。
+	if watchBatch, ok := s.cursors.nextWatchBatch(cursorID, batchSize); ok {
+		next := make(bson.A, 0, len(watchBatch))
+		for _, d := range watchBatch {
+			next = append(next, d)
+		}
+		return bson.D{
+			{Key: "cursor", Value: bson.D{
+				{Key: "id", Value: cursorID},
+				{Key: "ns", Value: ctx.namespace(collName)},
+				{Key: "nextBatch", Value: next},
+			}},
+			{Key: "ok", Value: 1.0},
+		}
+	}
 
 	batch, exhausted, ok := s.cursors.nextBatch(cursorID, batchSize)
 	if !ok {
@@ -414,6 +435,11 @@ func (s *Server) handleAggregate(ctx *commandContext) bson.D {
 			return errorResponse(errs.New(errs.CodeBadValue, "pipeline 阶段必须是文档"))
 		}
 		stages = append(stages, stage)
+	}
+
+	// 变更流：管道以 $changeStream 开头时，开启长驻游标而非执行普通聚合。
+	if isChangeStreamPipeline(stages) {
+		return s.handleChangeStream(ctx)
 	}
 
 	collection := ctx.engine.Collection(ctx.namespace(collName))

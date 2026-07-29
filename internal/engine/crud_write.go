@@ -69,6 +69,12 @@ func (c *Collection) FindAndModify(opts FindAndModifyOptions) (FindAndModifyResu
 		return FindAndModifyResult{}, err
 	}
 
+	// 从节点只读：拒绝客户端直接写入。
+	if err := c.engine.checkWritable(); err != nil {
+		c.engine.metrics.IncError()
+		return FindAndModifyResult{}, err
+	}
+
 	// 复合读-改-写：全程持有写锁保证原子性。
 	c.engine.writeMu.Lock()
 	defer c.engine.writeMu.Unlock()
@@ -157,6 +163,7 @@ func (c *Collection) famRemove(doc bson.M, key []byte, proj *projection) (FindAn
 		return FindAndModifyResult{}, err
 	}
 	c.engine.indexes.onDelete(c.namespace, doc, string(key))
+	c.engine.recordOplog(opDelete, c.namespace, original)
 	return FindAndModifyResult{Value: applyProjection(proj, original), UpdatedExisting: false}, nil
 }
 
@@ -175,6 +182,7 @@ func (c *Collection) famUpdate(doc bson.M, key []byte, opts FindAndModifyOptions
 		return FindAndModifyResult{}, err
 	}
 	c.engine.indexes.onUpdate(c.namespace, original, updated, string(key))
+	c.engine.recordOplog(opUpdate, c.namespace, deepCopyDoc(updated))
 
 	ret := original
 	if opts.New {
@@ -229,6 +237,7 @@ func (c *Collection) insertLocked(doc bson.M) (any, error) {
 		return nil, err
 	}
 	c.engine.indexes.onInsert(c.namespace, doc, string(key))
+	c.engine.recordOplog(opInsert, c.namespace, deepCopyDoc(doc))
 	return id, nil
 }
 

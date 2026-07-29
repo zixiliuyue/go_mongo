@@ -42,6 +42,12 @@ const (
 	CodeUserAlreadyExists Code = 51003
 	// CodeUnauthorized 表示未授权（未认证或权限不足）。
 	CodeUnauthorized Code = 13
+	// CodeWriteConflict 表示多文档事务提交时发生写写冲突（读/写的文档已被并发写改动）。
+	// 数值与 MongoDB 官方 WriteConflict 一致，客户端可据此重试事务。
+	CodeWriteConflict Code = 112
+	// CodeNotWritablePrimary 表示当前节点非主节点（从节点只读），写操作应发往主节点。
+	// 数值与 MongoDB 官方 NotWritablePrimary 一致。
+	CodeNotWritablePrimary Code = 10107
 )
 
 // Error 是系统统一的错误类型，携带错误码、消息与被包装的底层错误。

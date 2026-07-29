@@ -7,6 +7,7 @@ package server
 
 import (
 	"strings"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 
@@ -43,19 +44,48 @@ func lookup(cmd bson.D, key string) any {
 // dispatch 根据命令名分发处理，返回响应文档。
 // 任何命令处理失败都会转换为 MongoDB 风格的错误响应，而非中断连接。
 // 在分发前先执行命令级鉴权（若启用），未授权的命令直接返回 Unauthorized。
+// 分发完成后，将命令耗时交由慢查询分析器按级别记录（system.profile）。
 func (s *Server) dispatch(cc *connContext, cmd bson.D) bson.D {
 	name, _ := firstKey(cmd)
 	dbName, _ := lookup(cmd, "$db").(string)
-
 	ctx := &commandContext{engine: s.engine, dbName: dbName, command: cmd, conn: cc}
 
+	// 计时并在返回时记录分析记录（分析器按级别/阈值决定是否落入 system.profile）。
+	start := time.Now()
+	resp := s.dispatchCommand(ctx, name)
+	s.prof.record(profileNS(ctx, name), name, cmd, time.Since(start))
+	return resp
+}
+
+// profileNS 计算分析记录的命名空间：命令首字段值为集合名时用 "db.coll"，否则用 "db"。
+func profileNS(ctx *commandContext, name string) string {
+	if collName, ok := lookup(ctx.command, name).(string); ok && collName != "" {
+		return ctx.namespace(collName)
+	}
+	if ctx.dbName != "" {
+		return ctx.dbName
+	}
+	return "admin"
+}
+
+// dispatchCommand 执行鉴权、事务路由与命令分发的核心逻辑。
+func (s *Server) dispatchCommand(ctx *commandContext, name string) bson.D {
 	if err := s.authorize(ctx, name); err != nil {
 		return errorResponse(err)
 	}
 
-	switch strings.ToLower(name) {
+	// 事务路由：命令携带 autocommit:false 且会话存在活跃事务时，
+	// 将读写命令交由该事务执行（缓冲写，直到 commitTransaction 才落盘）。
+	lower := strings.ToLower(name)
+	if !isTxnControlCommand(lower) {
+		if txn := s.inTransaction(ctx); txn != nil {
+			return s.dispatchTxn(ctx, txn, lower)
+		}
+	}
+
+	switch lower {
 	case "hello", "ismaster", "isMaster":
-		return helloResponse()
+		return helloResponse(s.engine)
 	case "ping":
 		return okResponse()
 	case "buildinfo":
@@ -116,6 +146,20 @@ func (s *Server) dispatch(cc *connContext, cmd bson.D) bson.D {
 		return s.handleSaslStart(ctx)
 	case "saslcontinue":
 		return s.handleSaslContinue(ctx)
+	case "starttransaction":
+		return s.handleStartTransaction(ctx)
+	case "committransaction":
+		return s.handleCommitTransaction(ctx)
+	case "aborttransaction":
+		return s.handleAbortTransaction(ctx)
+	case "profile", "setprofilinglevel":
+		return s.handleProfile(ctx)
+	case "replsetgetstatus":
+		return s.handleReplSetGetStatus(ctx)
+	case "replsetstepup":
+		return s.handleReplSetStepUp(ctx)
+	case "replsetstepdown":
+		return s.handleReplSetStepDown(ctx)
 	default:
 		return errorResponse(errs.Newf(errs.CodeCommandNotFound, "不支持的命令: %s", name))
 	}
@@ -167,6 +211,10 @@ func codeName(code errs.Code) string {
 		return "UserAlreadyExists"
 	case errs.CodeUnauthorized:
 		return "Unauthorized"
+	case errs.CodeWriteConflict:
+		return "WriteConflict"
+	case errs.CodeNotWritablePrimary:
+		return "NotWritablePrimary"
 	default:
 		return "InternalError"
 	}

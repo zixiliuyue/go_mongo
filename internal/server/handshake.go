@@ -9,6 +9,8 @@ import (
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+
+	"github.com/gomongo/godb/internal/engine"
 )
 
 // maxWireVersion 声明支持的最高线路协议版本。
@@ -16,18 +18,27 @@ import (
 const maxWireVersion = 17
 
 // helloResponse 构造 hello/isMaster 的握手响应。
-func helloResponse() bson.D {
+//
+// 响应中的可写性字段依据引擎的复制角色动态给出：主节点 isWritablePrimary=true、
+// readOnly=false；从节点则相反，使驱动能据此把写请求路由到主节点、把读请求发往从节点。
+func helloResponse(eng *engine.Engine) bson.D {
 	now := primitive.NewDateTimeFromTime(time.Now())
+	writable := eng == nil || eng.IsPrimary()
+	role := "primary"
+	if eng != nil {
+		role = eng.Role().String()
+	}
 	return bson.D{
-		{Key: "ismaster", Value: true},          // 兼容旧字段名
-		{Key: "isWritablePrimary", Value: true}, // 新字段名：可写主节点
+		{Key: "ismaster", Value: writable},          // 兼容旧字段名
+		{Key: "isWritablePrimary", Value: writable}, // 新字段名：是否可写主节点
 		{Key: "maxBsonObjectSize", Value: int32(16 * 1024 * 1024)},
 		{Key: "maxMessageSizeBytes", Value: int32(48 * 1024 * 1024)},
 		{Key: "maxWriteBatchSize", Value: int32(100000)},
 		{Key: "localTime", Value: now},
 		{Key: "minWireVersion", Value: int32(0)},
 		{Key: "maxWireVersion", Value: int32(maxWireVersion)},
-		{Key: "readOnly", Value: false},
+		{Key: "readOnly", Value: !writable},
+		{Key: "replRole", Value: role}, // 扩展字段：暴露节点复制角色
 		{Key: "ok", Value: 1.0},
 	}
 }

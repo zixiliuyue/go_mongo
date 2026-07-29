@@ -117,6 +117,13 @@ type lookupSpec struct {
 // 对每条输入文档，取其 localField 值，在 from 集合中查找 foreignField 等于该值
 // 的全部文档，以数组写入 as 字段；无匹配时 as 为空数组。
 func (ctx *aggContext) stageLookup(docs []bson.M, spec any) ([]bson.M, error) {
+	// 子管道形式：{from, let, pipeline, as}。存在 pipeline 键时走子管道实现。
+	if m, ok := asBSONM(spec); ok {
+		if _, hasPipe := m["pipeline"]; hasPipe {
+			return ctx.stageLookupPipeline(docs, m)
+		}
+	}
+
 	ls, err := parseLookupSpec(spec)
 	if err != nil {
 		return nil, err
