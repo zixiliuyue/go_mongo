@@ -8,39 +8,17 @@ package query
 import (
 	"strings"
 
-	"go.mongodb.org/mongo-driver/bson/primitive"
+	"github.com/gomongo/godb/internal/bsonutil"
 )
 
-// toMap 将各种文档表示统一转换为 map[string]any。
-// bson 解码结果可能是 primitive.M、primitive.D 或原生 map，这里统一处理。
+// toMap 将各种文档表示统一转换为 map[string]any（委托 bsonutil 统一实现）。
 func toMap(v any) (map[string]any, bool) {
-	switch d := v.(type) {
-	case map[string]any:
-		return d, true
-	case primitive.M:
-		return map[string]any(d), true
-	case primitive.D:
-		// primitive.D 是有序键值对切片，转换为 map 便于按键取值。
-		m := make(map[string]any, len(d))
-		for _, e := range d {
-			m[e.Key] = e.Value
-		}
-		return m, true
-	default:
-		return nil, false
-	}
+	return bsonutil.ToMap(v)
 }
 
-// toSlice 将各种数组表示统一转换为 []any。
+// toSlice 将各种数组表示统一转换为 []any（委托 bsonutil 统一实现）。
 func toSlice(v any) ([]any, bool) {
-	switch a := v.(type) {
-	case []any:
-		return a, true
-	case primitive.A:
-		return []any(a), true
-	default:
-		return nil, false
-	}
+	return bsonutil.ToSlice(v)
 }
 
 // resolveField 根据点号路径从文档中取值，支持嵌套文档与数组遍历。
@@ -48,10 +26,27 @@ func toSlice(v any) ([]any, bool) {
 // 返回所有匹配到的候选值集合：因为路径穿越数组时，会对数组的每个元素
 // 继续解析，从而可能产生多个候选值（MongoDB 的数组字段匹配语义）。
 // 第二个返回值表示路径是否至少解析到一个存在的值。
+//
+// 说明：本函数每次调用都会 strings.Split 路径。在“批量匹配”热点中，应优先使用
+// splitPath 在编译期预切分一次、再通过 resolveFieldParts 复用，避免每文档重复切分。
 func resolveField(doc any, path string) ([]any, bool) {
-	parts := strings.Split(path, ".")
+	return resolveFieldParts(doc, splitPath(path))
+}
+
+// resolveFieldParts 是 resolveField 的“预切分”版本：直接接收已切分好的路径段，
+// 避免在每次匹配（每个文档）时重复执行 strings.Split，是批量查询的性能关键路径。
+func resolveFieldParts(doc any, parts []string) ([]any, bool) {
 	results := resolvePathParts([]any{doc}, parts)
 	return results, len(results) > 0
+}
+
+// splitPath 将点号路径切分为路径段。空路径返回空切片。
+// 该函数供编译期一次性调用，切分结果被条件节点缓存复用。
+func splitPath(path string) []string {
+	if path == "" {
+		return nil
+	}
+	return strings.Split(path, ".")
 }
 
 // ResolveField 是 resolveField 的导出版本，供 engine 层的聚合表达式取值使用。

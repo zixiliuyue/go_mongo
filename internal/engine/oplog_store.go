@@ -116,6 +116,14 @@ func (s *oplogStore) readAll() ([]OplogEntry, error) {
 	return entries, nil
 }
 
+// sync 将已写入的内容刷到磁盘（fsync），保证崩溃时不丢已确认事件。
+func (s *oplogStore) sync() error {
+	if s.file == nil {
+		return nil
+	}
+	return s.file.Sync()
+}
+
 // close 关闭磁盘文件。
 func (s *oplogStore) close() error {
 	if s.file == nil {

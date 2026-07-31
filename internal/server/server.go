@@ -17,6 +17,7 @@ import (
 	"github.com/gomongo/godb/internal/auth"
 	"github.com/gomongo/godb/internal/engine"
 	"github.com/gomongo/godb/internal/logger"
+	"github.com/gomongo/godb/internal/ratelimit"
 	"github.com/gomongo/godb/internal/wire"
 )
 
@@ -39,6 +40,21 @@ type Server struct {
 
 	prof *profiler // 慢查询分析器（system.profile）
 
+	// slowQueryMS 是慢查询日志阈值（毫秒）：命令耗时超过它即写入结构化日志（Warn），
+	// 独立于分析器（system.profile）。<=0 表示关闭慢查询日志。对齐 MongoDB 始终记录
+	// 慢查询到 mongod 日志的行为，便于运维在不开启 profiling 时也能发现慢命令。
+	slowQueryMS int64
+
+	// traceEnabled 控制是否对每条命令做分布式追踪（生成 span 树并以 debug 日志导出）。
+	// 默认关闭，避免为常规负载引入额外开销；排障时可开启定位跨层耗时。
+	traceEnabled bool
+
+	// opLimiter 是 per-connection 的令牌桶（cap=burst，rate=ops/sec）；nil 表示未启用。
+	// 在 handleConn 中为每条新连接创建独立实例，耗尽时拒绝该连接的后续命令。
+	opLimiter *ratelimit.Limiter
+	opBurst   int
+	opRate    int
+
 	users    *userStore           // 用户与 SCRAM 凭据存储
 	sessions *auth.SessionManager // 认证会话/令牌管理
 	authConv *authConvManager     // 进行中的 SCRAM 会话状态机管理
@@ -55,6 +71,10 @@ type Options struct {
 	MaxConnections int
 	TLSConfig      *tls.Config // TLS 配置，nil 表示纯文本连接
 	AuthEnabled    bool        // 是否启用命令级鉴权（RBAC）
+	SlowQueryMS    int64       // 慢查询日志阈值（毫秒）；<=0 关闭，默认 100
+	TraceEnabled   bool        // 是否对每条命令做分布式追踪（默认关闭）
+	OpBurst        int         // per-connection 令牌桶容量（突发上限）；<=0 关闭限流
+	OpRate         int         // per-connection 每秒补充令牌数（限流速率）
 }
 
 // New 创建服务器实例。maxConnections<=0 时使用默认值 1000。
@@ -63,19 +83,27 @@ func New(opts Options) *Server {
 	if maxConns <= 0 {
 		maxConns = 1000
 	}
+	slowMS := opts.SlowQueryMS
+	if slowMS == 0 {
+		slowMS = defaultSlowMS // 未显式配置时用默认 100ms
+	}
 	return &Server{
-		engine:      opts.Engine,
-		log:         opts.Logger,
-		maxConns:    maxConns,
-		semaphore:   make(chan struct{}, maxConns),
-		tlsConfig:   opts.TLSConfig,
-		authEnabled: opts.AuthEnabled,
-		cursors:     newCursorManager(),
-		txns:        newTxnManager(),
-		prof:        newProfiler(),
-		users:       newUserStore(opts.Engine),
-		sessions:    auth.NewSessionManager(auth.DefaultSessionTTL),
-		authConv:    newAuthConvManager(),
+		engine:       opts.Engine,
+		log:          opts.Logger,
+		maxConns:     maxConns,
+		semaphore:    make(chan struct{}, maxConns),
+		tlsConfig:    opts.TLSConfig,
+		authEnabled:  opts.AuthEnabled,
+		slowQueryMS:  slowMS,
+		traceEnabled: opts.TraceEnabled,
+		opBurst:      opts.OpBurst,
+		opRate:       opts.OpRate,
+		cursors:      newCursorManager(),
+		txns:         newTxnManager(),
+		prof:         newProfiler(),
+		users:        newUserStore(opts.Engine),
+		sessions:     auth.NewSessionManager(auth.DefaultSessionTTL),
+		authConv:     newAuthConvManager(),
 	}
 }
 
@@ -91,7 +119,10 @@ func (s *Server) Serve(addr string) error {
 		ln = tls.NewListener(ln, s.tlsConfig)
 		s.log.Info("已启用 TLS 加密传输")
 	}
+	// 保存监听器（受 s.mu 保护，避免与 Addr()/Close() 并发读写产生竞态）。
+	s.mu.Lock()
 	s.listener = ln
+	s.mu.Unlock()
 	s.log.Info("服务器已启动", "addr", addr, "tls", s.tlsConfig != nil)
 
 	for {
@@ -109,10 +140,13 @@ func (s *Server) Serve(addr string) error {
 
 // Addr 返回实际监听地址，便于测试中获取随机端口。
 func (s *Server) Addr() net.Addr {
-	if s.listener == nil {
+	s.mu.Lock()
+	ln := s.listener
+	s.mu.Unlock()
+	if ln == nil {
 		return nil
 	}
-	return s.listener.Addr()
+	return ln.Addr()
 }
 
 // acceptConn 通过信号量限制并发，超限时拒绝连接以保护服务器。
@@ -139,6 +173,13 @@ func (s *Server) handleConn(conn net.Conn) {
 	// 每个连接持有独立的认证状态；SCRAM 握手成功后被填充。
 	cc := &connContext{}
 
+	// per-connection 限流：构造一个独立的令牌桶（来自 server 配置），使得
+	// 单个连接突发过载不会影响其他连接；桶空时返回限流错误而非关闭连接。
+	var connLimiter *ratelimit.Limiter
+	if s.opBurst > 0 && s.opRate > 0 {
+		connLimiter = ratelimit.NewLimiter(s.opBurst, s.opRate)
+	}
+
 	for {
 		msg, err := wire.ReadMessage(conn)
 		if err != nil {
@@ -148,11 +189,33 @@ func (s *Server) handleConn(conn net.Conn) {
 			return
 		}
 
+		// 限流：桶空则返回 MongoDB 错误并继续循环（不关闭连接），由客户端决定是否重试。
+		if connLimiter != nil && !connLimiter.Take() {
+			s.log.Warn("连接被限流", "remote", conn.RemoteAddr())
+			_ = s.writeRateLimitResponse(conn, msg.Header.RequestID)
+			continue
+		}
+
 		if err := s.handleMessage(conn, cc, msg); err != nil {
 			s.log.Debug("处理消息失败", "err", err)
 			return
 		}
 	}
+}
+
+// writeRateLimitResponse 向对端回写一条速率受限错误响应（保持连接，不丢弃）。
+func (s *Server) writeRateLimitResponse(conn net.Conn, requestID int32) error {
+	resp := bson.D{
+		{Key: "ok", Value: 0.0},
+		{Key: "code", Value: int32(50)}, // ExceededTimeLimit，与 MongoDB 行为近似
+		{Key: "errmsg", Value: "rate limit exceeded"},
+	}
+	body, err := wire.EncodeOpMsg(requestID, resp)
+	if err != nil {
+		return err
+	}
+	_, err = conn.Write(body)
+	return err
 }
 
 // handleMessage 根据 opcode 解析请求、分发命令并写回响应。
@@ -224,10 +287,11 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
+	ln := s.listener
 	s.mu.Unlock()
 
-	if s.listener != nil {
-		s.listener.Close()
+	if ln != nil {
+		ln.Close()
 	}
 	s.wg.Wait()
 	return nil

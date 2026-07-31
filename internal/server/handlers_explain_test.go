@@ -37,16 +37,40 @@ func explainFindCmd(coll string, filter bson.D) bson.D {
 	}
 }
 
-// planStage 从 explain 响应中取 queryPlanner.winningPlan.stage。
+// planStage 从 explain 响应中取计划树的“叶子扫描阶段”（COLLSCAN / IXSCAN）。
+// winningPlan 现为嵌套算子树，叶子即最底层的 inputStage。
 func planStage(t *testing.T, resp bson.D) string {
 	t.Helper()
 	qp, ok := respValue(resp, "queryPlanner").(bson.D)
 	if !ok {
 		t.Fatalf("响应缺少 queryPlanner: %+v", resp)
 	}
-	wp, _ := respValue(qp, "winningPlan").(bson.D)
-	stage, _ := respValue(wp, "stage").(string)
+	node, _ := respValue(qp, "winningPlan").(bson.D)
+	// 沿 inputStage 下降到叶子。
+	for {
+		next, ok := respValue(node, "inputStage").(bson.D)
+		if !ok {
+			break
+		}
+		node = next
+	}
+	stage, _ := respValue(node, "stage").(string)
 	return stage
+}
+
+// planLeafDetail 返回计划树叶子节点中某字段的值（如 indexName）。
+func planLeafDetail(t *testing.T, resp bson.D, key string) any {
+	t.Helper()
+	qp, _ := respValue(resp, "queryPlanner").(bson.D)
+	node, _ := respValue(qp, "winningPlan").(bson.D)
+	for {
+		next, ok := respValue(node, "inputStage").(bson.D)
+		if !ok {
+			break
+		}
+		node = next
+	}
+	return respValue(node, key)
 }
 
 // execStat 从 explain 响应中取 executionStats 下的某整型统计值。
@@ -109,10 +133,8 @@ func TestExplainIXScan(t *testing.T) {
 	if n := execStat(t, resp, "nReturned"); n != 2 {
 		t.Errorf("期望 nReturned=2，实际 %d", n)
 	}
-	// winningPlan 应携带命中的索引名。
-	qp, _ := respValue(resp, "queryPlanner").(bson.D)
-	wp, _ := respValue(qp, "winningPlan").(bson.D)
-	if name, _ := respValue(wp, "indexName").(string); name != "city_1" {
+	// winningPlan 叶子（IXSCAN）应携带命中的索引名。
+	if name, _ := planLeafDetail(t, resp, "indexName").(string); name != "city_1" {
 		t.Errorf("期望 indexName=city_1，实际 %q", name)
 	}
 }

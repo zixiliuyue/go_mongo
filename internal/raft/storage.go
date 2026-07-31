@@ -22,6 +22,34 @@ import (
 	"sync"
 )
 
+// 以下包级函数变量是为“错误分支可测性”预留的注入点（seam）。
+// 生产环境它们指向真实的标准库实现；测试可临时替换以确定性地触发写盘/编码失败等
+// 在正常环境几乎不可复现的错误路径，从而实现对错误处理逻辑的完整覆盖。
+var (
+	// osMkdirAll 对应 os.MkdirAll（创建目录）。
+	osMkdirAll = os.MkdirAll
+	// osRename 对应 os.Rename（原子重命名）。
+	osRename = os.Rename
+	// osReadFile 对应 os.ReadFile（读取整文件）。
+	osReadFile = os.ReadFile
+	// jsonMarshalState 对应 json.Marshal（序列化状态）。
+	jsonMarshalState = json.Marshal
+	// openTempFileFn 打开临时文件，返回可写入/同步/关闭的句柄。
+	openTempFileFn = defaultOpenTempFile
+)
+
+// syncWriteCloser 抽象临时文件句柄所需的最小方法集，便于测试注入失败。
+type syncWriteCloser interface {
+	Write(p []byte) (int, error)
+	Sync() error
+	Close() error
+}
+
+// defaultOpenTempFile 是 openTempFileFn 的默认实现：以覆盖写方式打开临时文件。
+func defaultOpenTempFile(name string) (syncWriteCloser, error) {
+	return os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+}
+
 // PersistentState 是需要持久化的 Raft 状态快照。
 type PersistentState struct {
 	CurrentTerm uint64     `json:"current_term"` // 已知最新任期
@@ -86,7 +114,7 @@ const raftStateFileName = "raft-state.json"
 
 // NewFileStorage 在指定目录创建/打开文件存储。目录不存在时会尝试创建。
 func NewFileStorage(dir string) (*FileStorage, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := osMkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 	return &FileStorage{path: filepath.Join(dir, raftStateFileName)}, nil
@@ -97,12 +125,12 @@ func (f *FileStorage) Save(state PersistentState) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	data, err := json.Marshal(state)
+	data, err := jsonMarshalState(state)
 	if err != nil {
 		return err
 	}
 	tmp := f.path + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	file, err := openTempFileFn(tmp)
 	if err != nil {
 		return err
 	}
@@ -119,7 +147,7 @@ func (f *FileStorage) Save(state PersistentState) error {
 		return err
 	}
 	// 原子 rename：POSIX 保证 rename 是原子操作。
-	return os.Rename(tmp, f.path)
+	return osRename(tmp, f.path)
 }
 
 // Load 从磁盘读取状态；文件不存在时返回 loaded=false（首次启动的正常情况）。
@@ -127,7 +155,7 @@ func (f *FileStorage) Load() (PersistentState, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	data, err := os.ReadFile(f.path)
+	data, err := osReadFile(f.path)
 	if os.IsNotExist(err) {
 		return PersistentState{}, false, nil
 	}

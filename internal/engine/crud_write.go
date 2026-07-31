@@ -194,7 +194,11 @@ func (c *Collection) famUpdate(doc bson.M, key []byte, opts FindAndModifyOptions
 // famUpsert 执行 findAndModify 未匹配时的插入分支。
 func (c *Collection) famUpsert(opts FindAndModifyOptions, proj *projection) (FindAndModifyResult, error) {
 	c.engine.metrics.IncOp(metrics.OpInsert)
-	newDoc := buildUpsertDoc(opts.Query, opts.Update)
+	newDoc, err := buildUpsertDoc(opts.Query, opts.Update)
+	if err != nil {
+		c.engine.metrics.IncError()
+		return FindAndModifyResult{}, err
+	}
 	id, err := c.insertLocked(newDoc)
 	if err != nil {
 		c.engine.metrics.IncError()
@@ -233,6 +237,9 @@ func (c *Collection) insertLocked(doc bson.M) (any, error) {
 	if err != nil {
 		return nil, errs.Wrap(err, errs.CodeBadValue, "文档序列化失败")
 	}
+	if err := c.engine.checkDocSize(len(raw)); err != nil {
+		return nil, err
+	}
 	if err := c.engine.store.Put(key, raw); err != nil {
 		return nil, err
 	}
@@ -247,7 +254,11 @@ func (c *Collection) insertLocked(doc bson.M) (any, error) {
 //   - 先把 query 中非 $ 前缀、且值不是操作符文档的字段作为基础字段；
 //   - 若 update 含操作符：在基础文档上应用这些操作符；
 //   - 若 update 为整体替换文档：用其字段覆盖（保留由 query 带入的 _id，若有）。
-func buildUpsertDoc(query, update bson.M) bson.M {
+//
+// 返回 update 应用过程中的错误（如非法操作符）。此前该错误被静默忽略，导致
+// upsert 出一个不完整文档，而普通 update 路径却会返回同样的错误 —— 行为不一致；
+// 现予以修正，使 upsert 与 update 对非法 update 文档的处理保持一致。
+func buildUpsertDoc(query, update bson.M) (bson.M, error) {
 	base := bson.M{}
 	for k, v := range query {
 		if len(k) > 0 && k[0] == '$' {
@@ -259,8 +270,10 @@ func buildUpsertDoc(query, update bson.M) bson.M {
 		base[k] = v
 	}
 	// applyUpdate 对“无操作符”视为整体替换（保留 _id），对“有操作符”原地修改。
-	_ = applyUpdate(base, update)
-	return base
+	if err := applyUpdate(base, update); err != nil {
+		return nil, err
+	}
+	return base, nil
 }
 
 // operatorDoc 判断值是否为“操作符文档”（含以 $ 开头的键），返回其 bson.M 形式。

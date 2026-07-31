@@ -105,7 +105,7 @@ func compileFieldCondition(field string, val any) (condition, error) {
 		return compileOperators(field, m)
 	}
 	// 隐式相等：{field: value}
-	return &fieldCond{field: field, op: &eqOp{expected: val}}, nil
+	return newFieldCond(field, &eqOp{expected: val}), nil
 }
 
 // hasOperatorKey 判断文档是否包含以 $ 开头的键，用于区分“操作符文档”与“字面文档”。
@@ -131,21 +131,26 @@ func compileOperators(field string, ops map[string]any) (condition, error) {
 	return &andCond{conds: conds}, nil
 }
 
+// newFieldCond 构造字段操作符条件，并预切分字段路径缓存到 parts（性能优化）。
+func newFieldCond(field string, op valueOp) *fieldCond {
+	return &fieldCond{field: field, parts: splitPath(field), op: op}
+}
+
 // buildOperator 根据操作符名称构建对应的字段条件。
 func buildOperator(op string, arg any, field string) (condition, error) {
 	switch op {
 	case "$eq":
-		return &fieldCond{field: field, op: &eqOp{expected: arg}}, nil
+		return newFieldCond(field, &eqOp{expected: arg}), nil
 	case "$ne":
-		return &fieldCond{field: field, op: &neOp{expected: arg}}, nil
+		return newFieldCond(field, &neOp{expected: arg}), nil
 	case "$gt":
-		return &fieldCond{field: field, op: &cmpOp{expected: arg, want: []int{1}}}, nil
+		return newFieldCond(field, &cmpOp{expected: arg, want: []int{1}}), nil
 	case "$gte":
-		return &fieldCond{field: field, op: &cmpOp{expected: arg, want: []int{0, 1}}}, nil
+		return newFieldCond(field, &cmpOp{expected: arg, want: []int{0, 1}}), nil
 	case "$lt":
-		return &fieldCond{field: field, op: &cmpOp{expected: arg, want: []int{-1}}}, nil
+		return newFieldCond(field, &cmpOp{expected: arg, want: []int{-1}}), nil
 	case "$lte":
-		return &fieldCond{field: field, op: &cmpOp{expected: arg, want: []int{-1, 0}}}, nil
+		return newFieldCond(field, &cmpOp{expected: arg, want: []int{-1, 0}}), nil
 	case "$in":
 		return buildInOp(field, arg, false)
 	case "$nin":
@@ -155,7 +160,7 @@ func buildOperator(op string, arg any, field string) (condition, error) {
 		if !ok {
 			return nil, errs.New(errs.CodeBadValue, "$exists 的值必须是布尔类型")
 		}
-		return &existsCond{field: field, want: b}, nil
+		return &existsCond{field: field, parts: splitPath(field), want: b}, nil
 	case "$regex":
 		return buildRegexOp(field, arg)
 	case "$size":
@@ -190,7 +195,7 @@ func buildInOp(field string, arg any, negate bool) (condition, error) {
 	if !ok {
 		return nil, errs.New(errs.CodeBadValue, "$in/$nin 的值必须是数组")
 	}
-	return &fieldCond{field: field, op: &inOp{values: arr, negate: negate}}, nil
+	return newFieldCond(field, &inOp{values: arr, negate: negate}), nil
 }
 
 // buildRegexOp 构建 $regex 正则匹配操作符。
@@ -208,7 +213,7 @@ func buildRegexOp(field string, arg any) (condition, error) {
 	if err != nil {
 		return nil, errs.Wrap(err, errs.CodeBadValue, "非法的正则表达式")
 	}
-	return &fieldCond{field: field, op: &regexOp{re: re}}, nil
+	return newFieldCond(field, &regexOp{re: re}), nil
 }
 
 // buildSizeOp 构建 $size：匹配“字段是数组且长度恰为 n”的文档。
@@ -217,7 +222,7 @@ func buildSizeOp(field string, arg any) (condition, error) {
 	if !ok || n < 0 {
 		return nil, errs.New(errs.CodeBadValue, "$size 的值必须是非负整数")
 	}
-	return &sizeCond{field: field, size: n}, nil
+	return &sizeCond{field: field, parts: splitPath(field), size: n}, nil
 }
 
 // buildAllOp 构建 $all：匹配“字段数组包含给定数组的全部元素”的文档。
@@ -226,7 +231,7 @@ func buildAllOp(field string, arg any) (condition, error) {
 	if !ok {
 		return nil, errs.New(errs.CodeBadValue, "$all 的值必须是数组")
 	}
-	return &allCondField{field: field, values: arr}, nil
+	return &allCondField{field: field, parts: splitPath(field), values: arr}, nil
 }
 
 // buildModOp 构建 $mod：匹配“字段值 % divisor == remainder”的文档。
@@ -241,7 +246,7 @@ func buildModOp(field string, arg any) (condition, error) {
 	if !ok1 || !ok2 || divisor == 0 {
 		return nil, errs.New(errs.CodeBadValue, "$mod 的除数与余数必须是数字且除数非零")
 	}
-	return &fieldCond{field: field, op: &modOp{divisor: divisor, remainder: remainder}}, nil
+	return newFieldCond(field, &modOp{divisor: divisor, remainder: remainder}), nil
 }
 
 // buildTypeOp 构建 $type：匹配“字段值的 BSON 类型别名等于给定类型”的文档。
@@ -250,7 +255,7 @@ func buildTypeOp(field string, arg any) (condition, error) {
 	if !ok || name == "" {
 		return nil, errs.New(errs.CodeBadValue, "$type 的值必须是非空类型别名字符串")
 	}
-	return &fieldCond{field: field, op: &typeOp{typeName: name}}, nil
+	return newFieldCond(field, &typeOp{typeName: name}), nil
 }
 
 // buildElemMatchOp 构建 $elemMatch：匹配“字段数组中存在某元素满足子条件”的文档。
@@ -267,13 +272,13 @@ func buildElemMatchOp(field string, arg any) (condition, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &elemMatchCond{field: field, elemOps: ops}, nil
+		return &elemMatchCond{field: field, parts: splitPath(field), elemOps: ops}, nil
 	}
 	inner, err := compileDocument(sub)
 	if err != nil {
 		return nil, err
 	}
-	return &elemMatchCond{field: field, subDoc: inner}, nil
+	return &elemMatchCond{field: field, parts: splitPath(field), subDoc: inner}, nil
 }
 
 // buildElemValueOps 将 $elemMatch 的操作符子文档编译为一组直接作用于元素值的操作符。

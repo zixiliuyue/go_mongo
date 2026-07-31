@@ -9,6 +9,7 @@ import (
 
 	"github.com/gomongo/godb/internal/engine"
 	"github.com/gomongo/godb/internal/errs"
+	"github.com/gomongo/godb/internal/trace"
 )
 
 // toBSONM 将任意 bson 文档值统一转换为 bson.M，便于按键访问。
@@ -148,6 +149,9 @@ func (s *Server) handleFind(ctx *commandContext) bson.D {
 	}
 
 	collection := ctx.engine.Collection(ctx.namespace(collName))
+	// 追踪：为引擎查询开子 span（挂到 dispatch 根 span 下），定位查询阶段耗时。
+	_, qspan := trace.StartSpan(ctx.traceCtx, "engine.find")
+	qspan.SetAttr("ns", ctx.namespace(collName))
 	docs, err := collection.FindWith(engine.FindOptions{
 		Filter:     filter,
 		Sort:       sortFields,
@@ -155,6 +159,8 @@ func (s *Server) handleFind(ctx *commandContext) bson.D {
 		Limit:      intFromCommand(lookup(ctx.command, "limit")),
 		Projection: projection,
 	})
+	qspan.SetAttr("returned", len(docs))
+	qspan.End()
 	if err != nil {
 		return errorResponse(err)
 	}

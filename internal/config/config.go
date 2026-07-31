@@ -24,25 +24,31 @@ type Config struct {
 	Log     LogConfig     `yaml:"log"`     // 日志相关配置
 }
 
-// ServerConfig 描述线路协议服务器的监听参数。
+// ServerConfig 描述线路协议服务器的监听参数与安全限制。
 type ServerConfig struct {
 	Host           string `yaml:"host"`            // 监听地址
 	Port           int    `yaml:"port"`            // 监听端口
 	MaxConnections int    `yaml:"max_connections"` // 最大并发连接数
+	MaxBatchSize   int    `yaml:"max_batch_size"`  // 批量操作（insert/update/delete）单次最大条数，默认 1000
 	TLSEnable      bool   `yaml:"tls_enable"`      // 是否启用 TLS 加密传输
 	TLSCertFile    string `yaml:"tls_cert_file"`   // TLS 证书文件路径（PEM 格式）
 	TLSKeyFile     string `yaml:"tls_key_file"`    // TLS 私钥文件路径（PEM 格式）
 	AuthEnable     bool   `yaml:"auth_enable"`     // 是否启用命令级鉴权（RBAC）
+	TraceEnable    bool   `yaml:"trace_enable"`    // 是否启用命令级分布式追踪（默认关闭，排障用）
+	OpBurst        int    `yaml:"op_burst"`        // per-connection 令牌桶容量（突发上限）；<=0 关闭限流
+	OpRate         int    `yaml:"op_rate"`         // per-connection 每秒补充令牌数（限流速率）
 	MonitorAddr    string `yaml:"monitor_addr"`    // HTTP 监控端点监听地址（如 ":8080"），为空则不启用
 }
 
-// StorageConfig 描述磁盘存储引擎的参数。
+// StorageConfig 描述磁盘存储引擎的参数与数据限制。
 type StorageConfig struct {
-	DataDir       string `yaml:"data_dir"`        // 数据文件目录
-	MaxDatafileMB int    `yaml:"max_datafile_mb"` // 单个数据文件的最大体积（MB），超过后滚动新文件
-	SyncOnWrite   bool   `yaml:"sync_on_write"`   // 每次写入是否强制 fsync，保证持久性但降低吞吐
-	EnableWAL     bool   `yaml:"enable_wal"`      // 是否启用预写日志（WAL），提供更强的崩溃恢复保证
-	PersistOplog  bool   `yaml:"persist_oplog"`   // 是否持久化 oplog（变更流/复制断点续读与崩溃恢复）
+	DataDir           string `yaml:"data_dir"`             // 数据文件目录
+	MaxDatafileMB     int    `yaml:"max_datafile_mb"`      // 单个数据文件的最大体积（MB），超过后滚动新文件
+	MaxDocumentSizeMB int    `yaml:"max_document_size_mb"` // 单文档最大体积（MB），默认 16（MongoDB 标准上限）
+	MaxBSONDepth      int    `yaml:"max_bson_depth"`       // BSON 嵌套最大深度，默认 20
+	SyncOnWrite       bool   `yaml:"sync_on_write"`        // 每次写入是否强制 fsync，保证持久性但降低吞吐
+	EnableWAL         bool   `yaml:"enable_wal"`           // 是否启用预写日志（WAL），提供更强的崩溃恢复保证
+	PersistOplog      bool   `yaml:"persist_oplog"`        // 是否持久化 oplog（变更流/复制断点续读与崩溃恢复）
 }
 
 // LogConfig 描述日志输出参数。
@@ -58,11 +64,14 @@ func Default() *Config {
 			Host:           "127.0.0.1",
 			Port:           27017,
 			MaxConnections: 1000,
+			MaxBatchSize:   1000,
 		},
 		Storage: StorageConfig{
-			DataDir:       "./data",
-			MaxDatafileMB: 128,
-			SyncOnWrite:   false,
+			DataDir:           "./data",
+			MaxDatafileMB:     128,
+			MaxDocumentSizeMB: 16,
+			MaxBSONDepth:      20,
+			SyncOnWrite:       false,
 		},
 		Log: LogConfig{
 			Level:  "info",
@@ -116,6 +125,21 @@ func applyEnv(cfg *Config) {
 			cfg.Server.Port = port
 		}
 	}
+	if v := os.Getenv("GODB_SERVER_MAX_BATCH_SIZE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Server.MaxBatchSize = n
+		}
+	}
+	if v := os.Getenv("GODB_STORAGE_MAX_DOCUMENT_SIZE_MB"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Storage.MaxDocumentSizeMB = n
+		}
+	}
+	if v := os.Getenv("GODB_STORAGE_MAX_BSON_DEPTH"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Storage.MaxBSONDepth = n
+		}
+	}
 	if v := os.Getenv("GODB_SERVER_TLS_ENABLE"); v != "" {
 		cfg.Server.TLSEnable = strings.EqualFold(v, "true")
 	}
@@ -127,6 +151,19 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("GODB_SERVER_AUTH_ENABLE"); v != "" {
 		cfg.Server.AuthEnable = strings.EqualFold(v, "true")
+	}
+	if v := os.Getenv("GODB_SERVER_TRACE_ENABLE"); v != "" {
+		cfg.Server.TraceEnable = strings.EqualFold(v, "true")
+	}
+	if v := os.Getenv("GODB_SERVER_OP_BURST"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Server.OpBurst = n
+		}
+	}
+	if v := os.Getenv("GODB_SERVER_OP_RATE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Server.OpRate = n
+		}
 	}
 	if v := os.Getenv("GODB_SERVER_MONITOR_ADDR"); v != "" {
 		cfg.Server.MonitorAddr = v
@@ -164,6 +201,15 @@ func (c *Config) validate() error {
 	}
 	if c.Storage.MaxDatafileMB <= 0 {
 		return fmt.Errorf("单文件大小上限必须为正数: %d", c.Storage.MaxDatafileMB)
+	}
+	if c.Server.MaxBatchSize <= 0 {
+		return fmt.Errorf("批量操作上限必须为正数: %d", c.Server.MaxBatchSize)
+	}
+	if c.Storage.MaxDocumentSizeMB <= 0 {
+		return fmt.Errorf("单文档大小上限必须为正数: %d", c.Storage.MaxDocumentSizeMB)
+	}
+	if c.Storage.MaxBSONDepth <= 0 {
+		return fmt.Errorf("BSON 最大深度必须为正数: %d", c.Storage.MaxBSONDepth)
 	}
 	// TLS 校验：启用 TLS 时，证书和密钥文件路径必须同时非空。
 	if c.Server.TLSEnable {

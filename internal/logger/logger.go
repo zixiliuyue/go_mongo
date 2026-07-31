@@ -14,6 +14,9 @@ import (
 // Logger 是对 slog.Logger 的薄封装，暴露常用的分级日志方法。
 type Logger struct {
 	inner *slog.Logger
+	// levelVar 持有当前日志级别，支持运行时动态调整（如 SIGHUP 热加载）。
+	// slog 的 Handler 通过引用它读取级别，故 SetLevel 后立即生效。
+	levelVar *slog.LevelVar
 }
 
 // New 根据级别与格式创建日志器。
@@ -21,7 +24,9 @@ type Logger struct {
 //   - level:  debug/info/warn/error，非法值回退为 info；
 //   - format: json 输出结构化 JSON，其余（如 text）输出可读文本。
 func New(level, format string) *Logger {
-	opts := &slog.HandlerOptions{Level: parseLevel(level)}
+	lv := new(slog.LevelVar)
+	lv.Set(parseLevel(level))
+	opts := &slog.HandlerOptions{Level: lv}
 
 	var handler slog.Handler
 	if strings.EqualFold(format, "json") {
@@ -29,7 +34,32 @@ func New(level, format string) *Logger {
 	} else {
 		handler = slog.NewTextHandler(os.Stdout, opts)
 	}
-	return &Logger{inner: slog.New(handler)}
+	return &Logger{inner: slog.New(handler), levelVar: lv}
+}
+
+// SetLevel 在运行时动态调整日志级别（用于 SIGHUP 配置热加载）。
+// 非法级别回退为 info。调整立即对后续日志生效，无需重建日志器。
+func (l *Logger) SetLevel(level string) {
+	if l.levelVar != nil {
+		l.levelVar.Set(parseLevel(level))
+	}
+}
+
+// Level 返回当前日志级别的字符串表示（debug/info/warn/error）。
+func (l *Logger) Level() string {
+	if l.levelVar == nil {
+		return "info"
+	}
+	switch l.levelVar.Level() {
+	case slog.LevelDebug:
+		return "debug"
+	case slog.LevelWarn:
+		return "warn"
+	case slog.LevelError:
+		return "error"
+	default:
+		return "info"
+	}
 }
 
 // parseLevel 将字符串级别转换为 slog.Level，未知级别回退为 Info。

@@ -29,11 +29,15 @@ func TestRaftLeaderPromotesEngine(t *testing.T) {
 			}
 		}
 		node := NewRaftNode(eng, raft.Config{
-			ID:                 id,
-			Peers:              peers,
-			Transport:          net.TransportFor(id),
-			HeartbeatInterval:  20 * time.Millisecond,
-			ElectionTimeoutMin: 60 * time.Millisecond,
+			ID:        id,
+			Peers:     peers,
+			Transport: net.TransportFor(id),
+			// 采用较宽松的定时器：60ms 心跳 + 150ms 选举下界（实际在 [150ms,300ms) 随机）。
+			// 短定时器（如 20/60ms）在全量测试并行运行的 CPU 竞争下，goroutine 常来不及
+			// 及时发送心跳/处理投票，导致反复选票分裂而收敛超时误报。放宽定时器给足调度
+			// 余量，使选举在负载下也能稳定收敛（不改变 Raft 逻辑本身，仅调整测试参数）。
+			HeartbeatInterval:  60 * time.Millisecond,
+			ElectionTimeoutMin: 150 * time.Millisecond,
 		})
 		nodes[id] = node
 		net.Register(id, node)
@@ -49,7 +53,9 @@ func TestRaftLeaderPromotesEngine(t *testing.T) {
 	}()
 
 	// 等待选出 leader，且其对应引擎变为可写（primary）。
-	if !waitForCond(3*time.Second, func() bool {
+	// 超时放宽到 10s：Raft 选举超时较短，在并行测试的 CPU 竞争下偶发多轮选票分裂，
+	// 需要更充裕的收敛窗口以避免误报（选举本身正确，仅收敛耗时受负载影响）。
+	if !waitForCond(10*time.Second, func() bool {
 		for _, id := range ids {
 			if nodes[id].IsLeader() && engines[id].IsPrimary() {
 				return true

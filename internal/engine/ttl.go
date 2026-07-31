@@ -10,11 +10,15 @@
 package engine
 
 import (
+	"bytes"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 
 	"go.mongodb.org/mongo-driver/bson/primitive"
+
+	"github.com/gomongo/godb/internal/errs"
+	"github.com/gomongo/godb/internal/storage"
 )
 
 // ttlIndexSpec 描述一个 TTL 索引的回收所需信息。
@@ -55,26 +59,59 @@ func (e *Engine) ReapExpired(now time.Time) (int, error) {
 }
 
 // reapTTL 删除集合中“字段时间值 + expireAfter < now”的文档。
+//
+// 性能设计（相较早期实现的关键优化）：
+//
+//	早期实现先 Find 全表（O(n)），再对每个过期文档调用 DeleteOne({_id})，而彼时
+//	DeleteOne 又是一次全表扫描 —— 整体退化为 O(k·n)（k 为过期文档数）。
+//	本实现仅做一次底层扫描，在扫描回调内就地判定过期并直接按“扫描得到的存储 key”
+//	删除、同步维护二级索引与 oplog，复杂度降为 O(n)，且不产生逐条重复扫描/解码。
 func (c *Collection) reapTTL(field string, expireAfter int, now time.Time) (int, error) {
-	docs, err := c.Find(bson.M{}, 0)
+	// 从节点只读：不执行回收（写保护），返回 0。
+	if err := c.engine.checkWritable(); err != nil {
+		return 0, nil
+	}
+	cutoff := now.Add(-time.Duration(expireAfter) * time.Second)
+	prefix := c.prefix()
+
+	// 第一遍：单次扫描收集过期文档及其存储 key（不在扫描回调内改写存储，避免遍历期修改）。
+	type expiredDoc struct {
+		doc bson.M
+		key []byte
+	}
+	var expired []expiredDoc
+	err := c.engine.store.Scan(func(kv storage.KeyValue) error {
+		if !bytes.HasPrefix(kv.Key, prefix) {
+			return nil
+		}
+		var doc bson.M
+		if err := bson.Unmarshal(kv.Value, &doc); err != nil {
+			return errs.Wrap(err, errs.CodeInternalError, "TTL 扫描时文档反序列化失败")
+		}
+		t, ok := docFieldTime(doc, field)
+		if !ok {
+			return nil // 字段缺失或非时间类型：不过期（MongoDB 语义）
+		}
+		if t.Before(cutoff) {
+			k := make([]byte, len(kv.Key))
+			copy(k, kv.Key)
+			expired = append(expired, expiredDoc{doc: doc, key: k})
+		}
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
+
+	// 第二遍：按已知主键直接删除，O(1)/条，并维护索引与变更事件。
 	deleted := 0
-	cutoff := now.Add(-time.Duration(expireAfter) * time.Second)
-	for _, doc := range docs {
-		t, ok := docFieldTime(doc, field)
-		if !ok {
-			continue // 字段缺失或非时间类型：不过期（MongoDB 语义）
+	for _, ed := range expired {
+		if derr := c.engine.store.Delete(ed.key); derr != nil {
+			return deleted, derr
 		}
-		if t.Before(cutoff) {
-			id := doc["_id"]
-			n, derr := c.DeleteOne(bson.M{"_id": id})
-			if derr != nil {
-				return deleted, derr
-			}
-			deleted += n
-		}
+		c.engine.indexes.onDelete(c.namespace, ed.doc, string(ed.key))
+		c.engine.recordOplog(opDelete, c.namespace, deepCopyDoc(ed.doc))
+		deleted++
 	}
 	return deleted, nil
 }

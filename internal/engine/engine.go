@@ -10,6 +10,7 @@ package engine
 
 import (
 	"bytes"
+	"fmt"
 	"sync"
 	"time"
 
@@ -49,10 +50,14 @@ type Store interface {
 
 // Engine 是数据库引擎实例，持有底层存储与指标收集器。
 type Engine struct {
-	store   Store
-	metrics *metrics.Metrics
-	indexes *indexManager
-	oplog   *oplog // 内存操作日志；nil 表示未启用（变更流/复制依赖它）
+	store       Store
+	metrics     *metrics.Metrics
+	indexes     *indexManager
+	oplog       *oplog     // 内存操作日志；nil 表示未启用（变更流/复制依赖它）
+	logger      Logger     // 结构化日志；nil 时为无操作（见 SetLogger）
+	planCache   *PlanCache // 查询计划编译缓存；nil 表示不启用
+	docCache    *DocCache  // 文档解码缓存；nil 表示不启用（仅用于只读匹配路径）
+	maxDocBytes int32      // 单文档最大字节数（写入校验）；<=0 表示不限制
 
 	// role 是节点的复制角色（primary/secondary），以原子方式读写。
 	// 默认 0 = RolePrimary，保持单机既有“可写”行为。
@@ -64,6 +69,77 @@ type Engine struct {
 	writeMu sync.Mutex
 }
 
+// Logger 抽象引擎所需的分级日志能力，与 internal/logger.Logger 的方法签名兼容，
+// 便于直接注入项目日志器，也可在测试中替换。
+type Logger interface {
+	Warn(msg string, args ...any)
+	Error(msg string, args ...any)
+}
+
+// nopEngineLogger 是无操作日志，作为未注入 Logger 时的默认值，避免到处判空。
+type nopEngineLogger struct{}
+
+func (nopEngineLogger) Warn(string, ...any)  {}
+func (nopEngineLogger) Error(string, ...any) {}
+
+// SetLogger 注入引擎日志器（用于记录以往被静默吞掉的关键错误：索引重建失败、
+// oplog 落盘失败等）。传 nil 时保持无操作日志。返回引擎自身便于链式调用。
+func (e *Engine) SetLogger(l Logger) *Engine {
+	if l == nil {
+		e.logger = nopEngineLogger{}
+	} else {
+		e.logger = l
+	}
+	if e.oplog != nil {
+		e.oplog.logger = e.logger
+	}
+	return e
+}
+
+// EnablePlanCache 启用查询计划编译缓存。capacity 为缓存条目数上限（<=0 时不启用）。
+// 适合高频重复查询场景（如仪表盘、轮询），可避免反复编译相同结构的过滤条件。
+func (e *Engine) EnablePlanCache(capacity int) {
+	if capacity > 0 {
+		e.planCache = NewPlanCache(capacity)
+	} else {
+		e.planCache = nil
+	}
+}
+
+// EnableDocCache 启用文档解码缓存。capacity 为缓存条目数上限（<=0 时不启用）。
+//
+// 该缓存仅用于只读匹配路径（如 Count / 无索引 Find 的谓词判定），命中时复用已解码
+// 的共享文档，省去重复 bson.Unmarshal。写路径（update/delete）会主动使对应 key 失效，
+// 且命中校验依赖原始字节比对，保证不会返回陈旧文档。适合读多写少、重复扫描的场景。
+func (e *Engine) EnableDocCache(capacity int) {
+	if capacity > 0 {
+		e.docCache = NewDocCache(capacity)
+	} else {
+		e.docCache = nil
+	}
+}
+
+// SetMaxDocumentSizeMB 设置单文档最大字节数限制（MB）。<=0 表示不限制。
+// 写入时（Insert / Update / BulkWrite）会拒绝超限的文档，返回 BadValue 错误。
+// 默认限制为 16MB（MongoDB 标准上限），由配置文件 storage.max_document_size_mb 控制。
+func (e *Engine) SetMaxDocumentSizeMB(mb int) {
+	if mb > 0 {
+		e.maxDocBytes = int32(mb) << 20 // MB 转字节
+	} else {
+		e.maxDocBytes = 0
+	}
+}
+
+// checkDocSize 校验序列化后的文档大小是否超过配置上限。
+// 超限返回 BadValue 错误（对齐 MongoDB 对超大文档的拒绝语义）；未启用限制时始终通过。
+func (e *Engine) checkDocSize(size int) error {
+	if e.maxDocBytes > 0 && int32(size) > e.maxDocBytes {
+		return errs.New(errs.CodeBadValue,
+			fmt.Sprintf("文档大小 %d 字节超过上限 %d 字节", size, e.maxDocBytes))
+	}
+	return nil
+}
+
 // New 基于已打开的存储引擎创建数据库引擎。metrics 可为 nil。
 // store 参数接受任意实现了 Store 接口的存储引擎。
 // 构造时会从存储中加载已持久化的索引目录并重建内存索引（重启后索引自动恢复）。
@@ -71,11 +147,14 @@ func New(store Store, m *metrics.Metrics) *Engine {
 	if m == nil {
 		m = metrics.New()
 	}
-	e := &Engine{store: store, metrics: m, indexes: newIndexManager(store)}
+	e := &Engine{store: store, metrics: m, indexes: newIndexManager(store), logger: nopEngineLogger{}}
 	// 默认启用内存 oplog：变更流（建议3）与主从复制（建议7）依赖它按序消费写事件。
 	e.EnableOplog(0)
-	// 尽力重建索引；加载失败不阻断引擎启动，仅退化为无二级索引（查询回退全扫描）。
-	_ = e.rebuildIndexes()
+	// 尽力重建索引；加载失败不阻断引擎启动，仅退化为无二级索引（查询回退全扫描），
+	// 但记录告警日志，便于运维感知“索引未恢复”的降级状态。
+	if err := e.rebuildIndexes(); err != nil {
+		e.logger.Warn("启动时重建索引失败，二级索引暂不可用（查询将回退全表扫描）", "err", err.Error())
+	}
 	return e
 }
 
@@ -193,6 +272,10 @@ func (c *Collection) InsertOne(doc bson.M) (any, error) {
 		c.engine.metrics.IncError()
 		return nil, errs.Wrap(err, errs.CodeBadValue, "文档序列化失败")
 	}
+	if err := c.engine.checkDocSize(len(raw)); err != nil {
+		c.engine.metrics.IncError()
+		return nil, err
+	}
 	if err := c.engine.store.Put(key, raw); err != nil {
 		c.engine.metrics.IncError()
 		return nil, err
@@ -260,6 +343,10 @@ func (c *Collection) scanMatching(matcher *query.Matcher, limit int) ([]bson.M, 
 // 否则回退到全集合扫描。无论是否走索引，都会再用 matcher 复核，保证多条件过滤的正确性。
 // 当 sortFields 非空且索引匹配时，候选主键已按索引顺序排列，可避免后续排序。
 func (c *Collection) scanMatchingFilter(filter bson.M, matcher *query.Matcher, limit int, sortFields ...SortField) ([]bson.M, [][]byte, error) {
+	// IDHACK 快路径：仅按标量 _id 等值时，直接主键直取（O(1)），避免全表扫描。
+	if key, ok := c.idFastPathKey(filter); ok {
+		return c.getByIDKey(key, matcher)
+	}
 	// 使用索引选择器（含 sort 匹配）。
 	plan := c.engine.indexes.selectPlan(c.namespace, filter, sortFields)
 	if plan.kind == planNone {
@@ -297,6 +384,11 @@ func (c *Collection) scanMatchingFilter(filter bson.M, matcher *query.Matcher, l
 // scanForFind 供 FindWith 使用：执行索引选择并返回候选文档，同时报告结果是否
 // 已按请求的排序键有序（ordered=true 时调用方可跳过内存排序，实现 sort 免排序）。
 func (c *Collection) scanForFind(filter bson.M, matcher *query.Matcher, sortFields []SortField, limit int) ([]bson.M, bool, error) {
+	// IDHACK 快路径：单条 _id 等值直取，结果天然有序（单条）。
+	if key, ok := c.idFastPathKey(filter); ok {
+		docs, _, err := c.getByIDKey(key, matcher)
+		return docs, true, err
+	}
 	plan := c.engine.indexes.selectPlan(c.namespace, filter, sortFields)
 	if plan.kind == planNone {
 		docs, _, err := c.scanMatching(matcher, limit)

@@ -43,6 +43,20 @@ type OplogEntry struct {
 	Doc       bson.M      // insert/update 的完整新文档；delete 时为被删文档（可能仅含 _id）
 }
 
+// oplogPersister 抽象 oplog 的磁盘持久化后端，便于在不同存储格式实现间切换
+// （例如基础的 v1 追加日志与带文件头/索引/双 CRC 的 v2 格式），并方便测试替换。
+//
+// 约定：
+//   - appendEntry 持久化单条事件（按 opTime 递增顺序调用）；
+//   - readSince 返回 opTime 严格大于 after 的事件（用于断点续读）；
+//   - sync 将已写入内容刷到磁盘（fsync）；close 释放底层资源。
+type oplogPersister interface {
+	appendEntry(entry OplogEntry) error
+	readSince(after int64) ([]OplogEntry, error)
+	sync() error
+	close() error
+}
+
 // oplog 是操作日志：内存环形缓冲用于近实时订阅；可选挂接持久化后端（store），
 // 使事件落盘、进程重启后可续读、崩溃后不丢已确认变更。
 type oplog struct {
@@ -51,7 +65,8 @@ type oplog struct {
 	capacity int          // 内存容量上限
 	nextTime int64        // 下一条事件的 opTime（自增源）
 
-	store *oplogStore // 持久化后端；nil 表示纯内存模式
+	store  oplogPersister // 持久化后端；nil 表示纯内存模式
+	logger Logger         // 用于记录落盘失败等错误；nil 时不记录
 }
 
 // newOplog 创建一个指定容量的纯内存 oplog；capacity<=0 时使用默认容量。
@@ -76,9 +91,12 @@ func (o *oplog) append(op oplogOpType, ns string, doc bson.M) OplogEntry {
 		Doc:       doc,
 	}
 	o.nextTime++
-	// 先持久化（若启用）：保证“已确认即不丢”，落盘失败不阻断内存记录（尽力而为）。
+	// 先持久化（若启用）：保证“已确认即不丢”，落盘失败不阻断内存记录（尽力而为），
+	// 但需记录日志/告警，避免复制/变更流出现难以排查的静默断点。
 	if o.store != nil {
-		_ = o.store.appendEntry(entry)
+		if err := o.store.appendEntry(entry); err != nil && o.logger != nil {
+			o.logger.Error("oplog 事件落盘失败", "ns", ns, "opTime", entry.OpTime, "err", err.Error())
+		}
 	}
 	o.entries = append(o.entries, entry)
 	// 内存环形裁剪：超过容量时丢弃最旧事件。
@@ -197,21 +215,27 @@ func (e *Engine) EnableOplog(capacity int) {
 	}
 }
 
-// EnableOplogPersistent 启用带磁盘持久化的 oplog（幂等）。
+// EnableOplogPersistent 启用带磁盘持久化的 oplog（幂等），使用 v2 存储格式。
 //
-// 事件将追加写入 dir/oplog.log；进程重启时重放该文件重建内存环形缓冲与 nextTime，
-// 从而支持变更流/复制的断点续读与崩溃恢复。capacity<=0 时使用默认内存容量
-// （磁盘保留全量，不受此容量限制）。
+// v2 格式提供文件头、自描述记录（双 CRC + 记录魔数）、稀疏索引与可配置 fsync 策略：
+// 事件追加写入 dir/oplog.v2.log；进程重启时校验并重放该文件重建内存环形缓冲、
+// 稀疏索引与 nextTime，从而支持变更流/复制的断点续读与崩溃恢复。capacity<=0 时
+// 使用默认内存容量（磁盘保留全量，不受此容量限制）。
 //
-// 已启用纯内存 oplog 后再调用本函数会为其补挂持久化后端并重放已有磁盘记录。
+// 默认采用后台定时刷盘（syncInterval），在吞吐与可靠性间取得平衡。
 func (e *Engine) EnableOplogPersistent(dir string, capacity int) error {
+	return e.enableOplogPersistentV2(dir, capacity, defaultOplogV2Options())
+}
+
+// enableOplogPersistentV2 是 v2 持久化的内部实现，接受可配置的 v2 选项。
+func (e *Engine) enableOplogPersistentV2(dir string, capacity int, opts oplogV2Options) error {
 	if capacity <= 0 {
 		capacity = defaultOplogCapacity
 	}
 	if e.oplog == nil {
 		e.oplog = newOplog(capacity)
 	}
-	store, entries, err := openOplogStore(dir, capacity)
+	store, entries, err := openOplogStoreV2(dir, capacity, opts)
 	if err != nil {
 		return err
 	}

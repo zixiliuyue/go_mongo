@@ -294,7 +294,10 @@ func TestBuildUpsertDoc(t *testing.T) {
 		"b":   bson.M{"$gt": 1},
 		"$or": bson.A{bson.M{"c": 1}},
 	}
-	doc := buildUpsertDoc(query, bson.M{"$set": bson.M{"d": 2}})
+	doc, err := buildUpsertDoc(query, bson.M{"$set": bson.M{"d": 2}})
+	if err != nil {
+		t.Fatalf("构造 upsert 文档失败: %v", err)
+	}
 	if doc["a"] != "x" {
 		t.Errorf("等值字段 a 应带入: %+v", doc)
 	}
@@ -311,7 +314,10 @@ func TestBuildUpsertDoc(t *testing.T) {
 
 // TestBuildUpsertDocReplacement 验证整体替换文档的 upsert 构造。
 func TestBuildUpsertDocReplacement(t *testing.T) {
-	doc := buildUpsertDoc(bson.M{"a": 1}, bson.M{"only": "field"})
+	doc, err := buildUpsertDoc(bson.M{"a": 1}, bson.M{"only": "field"})
+	if err != nil {
+		t.Fatalf("构造 upsert 文档失败: %v", err)
+	}
 	// 整体替换：a（query 带入）被替换文档清空，仅保留替换字段。
 	if doc["only"] != "field" {
 		t.Errorf("替换字段应生效: %+v", doc)

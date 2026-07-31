@@ -79,6 +79,8 @@ var commandPrivilege = map[string]privilege{
 	"dropindexes":     privDDL,
 	"create":          privDDL,
 	"drop":            privDDL,
+	"backup":          privDDL,
+	"restore":         privDDL,
 	"createuser":      privUserAdmin,
 	"updateuser":      privUserAdmin,
 	"dropuser":        privUserAdmin,

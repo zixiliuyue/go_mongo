@@ -214,7 +214,10 @@ func (c *Collection) bulkReplace(op BulkOp, index int, res *BulkWriteResult) err
 
 // bulkUpsert 为 update*/replaceOne 的未匹配情形插入新文档并累加 upsert 结果。
 func (c *Collection) bulkUpsert(filter, updateOrReplacement bson.M, index int, res *BulkWriteResult) error {
-	newDoc := buildUpsertDoc(filter, updateOrReplacement)
+	newDoc, err := buildUpsertDoc(filter, updateOrReplacement)
+	if err != nil {
+		return err
+	}
 	id, err := c.insertLocked(newDoc)
 	if err != nil {
 		return err

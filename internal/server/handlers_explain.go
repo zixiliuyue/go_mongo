@@ -11,6 +11,9 @@
 package server
 
 import (
+	"fmt"
+	"strings"
+
 	"go.mongodb.org/mongo-driver/bson"
 
 	"github.com/gomongo/godb/internal/engine"
@@ -62,7 +65,7 @@ func explainInnerCommand(inner bson.M) (name, coll string) {
 	return "", ""
 }
 
-// explainFind 为 find 查询生成执行计划响应（支持 filter + sort）。
+// explainFind 为 find 查询生成执行计划响应（支持 filter + sort + projection）。
 func (s *Server) explainFind(ctx *commandContext, collName string, inner bson.M, verbosity string) bson.D {
 	filter, ok := toBSONM(inner["filter"])
 	if !ok {
@@ -72,7 +75,10 @@ func (s *Server) explainFind(ctx *commandContext, collName string, inner bson.M,
 	if err != nil {
 		return errorResponse(err)
 	}
-	return s.explainWithFilter(ctx, collName, filter, sortFields, verbosity)
+	// 是否含投影：影响计划树是否包含 PROJECTION 阶段。
+	proj, _ := toBSONM(inner["projection"])
+	hasProjection := len(proj) > 0
+	return s.explainWithFilterProj(ctx, collName, filter, sortFields, hasProjection, verbosity)
 }
 
 // explainCount 为 count 查询生成执行计划响应（过滤条件取 query 字段）。
@@ -81,17 +87,18 @@ func (s *Server) explainCount(ctx *commandContext, collName string, inner bson.M
 	if !ok {
 		return errorResponse(errs.New(errs.CodeBadValue, "query 必须是文档"))
 	}
-	return s.explainWithFilter(ctx, collName, filter, nil, verbosity)
+	return s.explainWithFilterProj(ctx, collName, filter, nil, false, verbosity)
 }
 
-// explainWithFilter 调用引擎生成查询计划并按 verbosity 组装 explain 响应。
-func (s *Server) explainWithFilter(ctx *commandContext, collName string, filter bson.M, sortFields []engine.SortField, verbosity string) bson.D {
+// explainWithFilterProj 调用引擎生成查询计划并按 verbosity 组装 explain 响应。
+func (s *Server) explainWithFilterProj(ctx *commandContext, collName string, filter bson.M, sortFields []engine.SortField, hasProjection bool, verbosity string) bson.D {
 	ns := ctx.namespace(collName)
 	collection := ctx.engine.Collection(ns)
 	plan, err := collection.ExplainWithSort(filter, sortFields)
 	if err != nil {
 		return errorResponse(err)
 	}
+	plan.HasProjection = hasProjection
 	return explainResponse(ns, plan, verbosity)
 }
 
@@ -119,21 +126,69 @@ func explainResponse(ns string, plan *engine.QueryPlan, verbosity string) bson.D
 }
 
 // queryPlannerDoc 组装 queryPlanner 段。
+//
+// winningPlan 采用嵌套的算子树（每个算子含 stage 与 inputStage 子算子），
+// 完整呈现数据流经的算子链（如 PROJECTION→SORT→FILTER→FETCH→IXSCAN），
+// 并附带 planTreeText 便于人读。
 func queryPlannerDoc(ns string, plan *engine.QueryPlan) bson.D {
-	winningPlan := bson.D{{Key: "stage", Value: plan.Stage}}
-	if plan.Stage == engine.StageIXScan {
-		winningPlan = append(winningPlan,
-			bson.E{Key: "planKind", Value: plan.PlanKind},
-			bson.E{Key: "indexName", Value: plan.IndexName},
-			bson.E{Key: "keyPattern", Value: indexKeyPattern(plan.IndexKeys)},
-		)
-	}
+	tree := plan.BuildPlanTree()
 	return bson.D{
 		{Key: "namespace", Value: ns},
-		{Key: "winningPlan", Value: winningPlan},
+		{Key: "winningPlan", Value: planNodeDoc(tree)},
+		{Key: "planTreeText", Value: renderPlanTree(tree)},
 		{Key: "sortInMemory", Value: plan.SortInMemory},
 		{Key: "rejectedPlans", Value: bson.A{}},
 	}
+}
+
+// planNodeDoc 递归地把计划树节点转换为嵌套的 explain 文档（含 inputStage）。
+func planNodeDoc(node *engine.PlanNode) bson.D {
+	if node == nil {
+		return nil
+	}
+	doc := bson.D{
+		{Key: "stage", Value: node.Stage},
+		{Key: "estRows", Value: int32(node.EstRows)},
+		{Key: "actualRows", Value: int32(node.ActualRows)},
+	}
+	// 合并该算子的附加信息（如 indexName/keyPattern）。
+	for _, e := range node.Detail {
+		doc = append(doc, e)
+	}
+	if node.Input != nil {
+		doc = append(doc, bson.E{Key: "inputStage", Value: planNodeDoc(node.Input)})
+	}
+	return doc
+}
+
+// renderPlanTree 把计划树渲染为缩进多行文本，直观展示算子层级与代价：
+//
+//	PROJECTION  (est=2, actual=2)
+//	  SORT  (est=2, actual=2)
+//	    FILTER  (est=5, actual=2)
+//	      FETCH  (est=5, actual=5)
+//	        IXSCAN  (est=5, actual=5) indexName=idx_age
+func renderPlanTree(node *engine.PlanNode) string {
+	var b strings.Builder
+	depth := 0
+	for n := node; n != nil; n = n.Input {
+		if depth > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(strings.Repeat("  ", depth))
+		b.WriteString(n.Stage)
+		b.WriteString(fmt.Sprintf("  (est=%d, actual=%d)", n.EstRows, n.ActualRows))
+		// 附带索引名（若有）便于快速识别命中的索引。
+		for _, e := range n.Detail {
+			if e.Key == "indexName" {
+				if s, _ := e.Value.(string); s != "" {
+					b.WriteString(" indexName=" + s)
+				}
+			}
+		}
+		depth++
+	}
+	return b.String()
 }
 
 // executionStatsDoc 组装 executionStats 段。
@@ -144,13 +199,4 @@ func executionStatsDoc(plan *engine.QueryPlan) bson.D {
 		{Key: "totalDocsExamined", Value: int32(plan.DocsExamined)},
 		{Key: "executionTimeMicros", Value: plan.ExecMicros},
 	}
-}
-
-// indexKeyPattern 将索引字段定义还原为 {field: 1|-1} 形式的 keyPattern。
-func indexKeyPattern(keys []engine.IndexKey) bson.D {
-	pattern := bson.D{}
-	for _, k := range keys {
-		pattern = append(pattern, bson.E{Key: k.Field, Value: int32(k.Order)})
-	}
-	return pattern
 }

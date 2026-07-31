@@ -74,13 +74,17 @@ func (c *notCond) match(doc any) bool {
 
 // fieldCond 在指定字段上应用一个值操作符。
 // 会解析字段路径（可能因数组展开出多个候选值），任一候选值满足即匹配。
+//
+// parts 是 field 的预切分路径段，在编译期计算一次并缓存，避免每次匹配（每文档）
+// 重复执行 strings.Split，是批量查询的性能关键优化。
 type fieldCond struct {
 	field string
+	parts []string
 	op    valueOp
 }
 
 func (c *fieldCond) match(doc any) bool {
-	values, found := resolveField(doc, c.field)
+	values, found := resolveFieldParts(doc, c.parts)
 	if !found {
 		// 字段不存在时，交由操作符决定（如 $ne / $nin 对缺失字段应视为匹配）。
 		return c.op.matchMissing()
@@ -105,11 +109,12 @@ func (c *fieldCond) match(doc any) bool {
 // existsCond 实现 $exists，判断字段是否存在。
 type existsCond struct {
 	field string
+	parts []string
 	want  bool
 }
 
 func (c *existsCond) match(doc any) bool {
-	_, found := resolveField(doc, c.field)
+	_, found := resolveFieldParts(doc, c.parts)
 	return found == c.want
 }
 
@@ -226,11 +231,12 @@ func (o *typeOp) matchMissing() bool {
 // sizeCond 实现 $size：字段必须是数组且长度恰为 size。
 type sizeCond struct {
 	field string
+	parts []string
 	size  int
 }
 
 func (c *sizeCond) match(doc any) bool {
-	values, found := resolveField(doc, c.field)
+	values, found := resolveFieldParts(doc, c.parts)
 	if !found {
 		return false
 	}
@@ -245,11 +251,12 @@ func (c *sizeCond) match(doc any) bool {
 // allCondField 实现 $all：字段数组必须包含 values 中的每一个元素。
 type allCondField struct {
 	field  string
+	parts  []string
 	values []any
 }
 
 func (c *allCondField) match(doc any) bool {
-	values, found := resolveField(doc, c.field)
+	values, found := resolveFieldParts(doc, c.parts)
 	if !found {
 		return false
 	}
@@ -283,12 +290,13 @@ func (c *allCondField) match(doc any) bool {
 // subDoc 非空时把元素当作子文档施加字段条件（形如 {a:1,b:{$gt:2}}）。
 type elemMatchCond struct {
 	field   string
+	parts   []string
 	elemOps []valueOp
 	subDoc  condition
 }
 
 func (c *elemMatchCond) match(doc any) bool {
-	values, found := resolveField(doc, c.field)
+	values, found := resolveFieldParts(doc, c.parts)
 	if !found {
 		return false
 	}

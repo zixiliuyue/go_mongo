@@ -7,6 +7,8 @@ package query
 
 import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
+
+	"github.com/gomongo/godb/internal/bsonutil"
 )
 
 // typeOrder 返回某个值在 BSON 规范排序中的“类型序号”。
@@ -62,21 +64,9 @@ func bsonTypeName(v any) string {
 	}
 }
 
-// toFloat 尝试将数字类型统一转换为 float64，返回值与是否为数字的标志。
-// 统一为 float64 便于跨 int/int64/float64 做数值比较。
+// toFloat 尝试将数字类型统一转换为 float64（委托 bsonutil 统一实现）。
 func toFloat(v any) (float64, bool) {
-	switch n := v.(type) {
-	case int:
-		return float64(n), true
-	case int32:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	case float64:
-		return n, true
-	default:
-		return 0, false
-	}
+	return bsonutil.ToFloat(v)
 }
 
 // CompareValues 比较两个值 a、b，返回：

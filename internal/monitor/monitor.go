@@ -20,9 +20,26 @@ import (
 
 // Handler 是 HTTP 监控端点的处理器，持有指标数据的引用。
 type Handler struct {
-	metrics *metrics.Metrics
-	startAt time.Time // 服务启动时间，用于计算 uptime
-	ready   atomic.Bool
+	metrics   *metrics.Metrics
+	startAt   time.Time // 服务启动时间，用于计算 uptime
+	ready     atomic.Bool
+	providers []HealthProvider // 各子系统健康探针（可选）
+}
+
+// HealthProvider 抽象一个子系统的健康检查。各子系统（存储/复制/缓存等）实现它，
+// 由 /health 端点聚合，返回结构化的分组件健康视图，便于运维定位"哪个组件降级"。
+type HealthProvider interface {
+	// HealthName 返回组件名称（如 "storage"、"replication"）。
+	HealthName() string
+	// HealthCheck 返回该组件的健康状态：healthy 表示是否正常，detail 为可选细节
+	//（如 {"role":"leader","lag_ms":12}），供运维排查使用。
+	HealthCheck() (healthy bool, detail map[string]any)
+}
+
+// componentHealth 是单个组件在响应中的健康视图。
+type componentHealth struct {
+	Status string         `json:"status"`           // "ok" 或 "degraded"
+	Detail map[string]any `json:"detail,omitempty"` // 组件自定义细节
 }
 
 // NewHandler 创建一个新的监控端点处理器。
@@ -47,10 +64,60 @@ func (h *Handler) SetReady(ready bool) {
 	h.ready.Store(ready)
 }
 
+// RegisterProvider 注册一个子系统健康探针，供 /health 端点聚合。
+func (h *Handler) RegisterProvider(p HealthProvider) {
+	h.providers = append(h.providers, p)
+}
+
 // RegisterRoutes 将所有监控路由注册到指定的 http.ServeMux。
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/healthz", h.handleHealthz)
+	mux.HandleFunc("/health", h.handleHealth)
 	mux.HandleFunc("/metrics", h.handleMetrics)
+}
+
+// handleHealth 处理 /health 结构化健康检查请求。
+//
+// 相比 /healthz 的简单存活探针，本端点聚合各子系统（存储/复制/缓存等）的健康状态，
+// 返回结构化 JSON，便于运维定位"整体健康但某组件降级"的情形：
+//
+//	{
+//	  "status": "ok",              // 任一组件 degraded 则整体为 "degraded"
+//	  "uptime": "1h2m3s",
+//	  "components": {
+//	    "storage": {"status": "ok"},
+//	    "replication": {"status": "degraded", "detail": {"lag_ms": 12000}}
+//	  }
+//	}
+//
+// 任一组件不健康时整体 HTTP 状态返回 503，便于编排系统据此路由/告警。
+func (h *Handler) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	components := make(map[string]componentHealth, len(h.providers))
+	overallHealthy := h.ready.Load()
+
+	for _, p := range h.providers {
+		healthy, detail := p.HealthCheck()
+		status := "ok"
+		if !healthy {
+			status = "degraded"
+			overallHealthy = false
+		}
+		components[p.HealthName()] = componentHealth{Status: status, Detail: detail}
+	}
+
+	resp := map[string]any{
+		"status":     "ok",
+		"uptime":     time.Since(h.startAt).Truncate(time.Second).String(),
+		"components": components,
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if overallHealthy {
+		w.WriteHeader(http.StatusOK)
+	} else {
+		resp["status"] = "degraded"
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // handleHealthz 处理 /healthz 健康检查请求。
@@ -153,8 +220,11 @@ func (h *Handler) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 //
 //	srv := monitor.StartServer(":8080", metrics.New())
 //	defer srv.Shutdown(context.Background())
-func StartServer(addr string, m *metrics.Metrics) *http.Server {
+func StartServer(addr string, m *metrics.Metrics, providers ...HealthProvider) *http.Server {
 	handler := NewHandler(m)
+	for _, p := range providers {
+		handler.RegisterProvider(p)
+	}
 	mux := http.NewServeMux()
 	handler.RegisterRoutes(mux)
 

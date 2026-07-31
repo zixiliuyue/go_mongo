@@ -143,6 +143,84 @@ func TestStageMergeDiscardNotMatched(t *testing.T) {
 	}
 }
 
+// TestStageMergeFieldMerge 验证 whenMatched=merge 的字段级合并（覆盖同名字段、保留其余字段）。
+func TestStageMergeFieldMerge(t *testing.T) {
+	eng := newAggTestEngine(t)
+	src := eng.Collection("test.src")
+	src.InsertOne(bson.M{"_id": 1, "v": 100, "extra": "new"})
+	dst := eng.Collection("test.dst")
+	dst.InsertOne(bson.M{"_id": 1, "v": 1, "keep": "old"})
+
+	if _, err := src.Aggregate([]bson.M{{"$merge": bson.M{"into": "dst", "whenMatched": "merge"}}}); err != nil {
+		t.Fatalf("$merge 失败: %v", err)
+	}
+	d1, _ := dst.FindOne(bson.M{"_id": 1})
+	if intFromAny(d1["v"]) != 100 {
+		t.Fatalf("merge 应用源覆盖 v=100，实际 %v", d1["v"])
+	}
+	if d1["keep"] != "old" {
+		t.Fatalf("merge 应保留目标已有字段 keep=old，实际 %v", d1["keep"])
+	}
+	if d1["extra"] != "new" {
+		t.Fatalf("merge 应带入源新字段 extra=new，实际 %v", d1["extra"])
+	}
+}
+
+// TestStageMergeWhenMatchedFail 验证 whenMatched=fail 命中已存在文档时报错。
+func TestStageMergeWhenMatchedFail(t *testing.T) {
+	eng := newAggTestEngine(t)
+	src := eng.Collection("test.src")
+	src.InsertOne(bson.M{"_id": 1, "v": 100})
+	dst := eng.Collection("test.dst")
+	dst.InsertOne(bson.M{"_id": 1, "v": 1})
+
+	if _, err := src.Aggregate([]bson.M{{"$merge": bson.M{"into": "dst", "whenMatched": "fail"}}}); err == nil {
+		t.Fatal("whenMatched=fail 命中已存在文档应报错")
+	}
+}
+
+// TestStageMergeWhenNotMatchedFail 验证 whenNotMatched=fail 未命中时报错。
+func TestStageMergeWhenNotMatchedFail(t *testing.T) {
+	eng := newAggTestEngine(t)
+	src := eng.Collection("test.src")
+	src.InsertOne(bson.M{"_id": 99, "v": 1})
+
+	if _, err := src.Aggregate([]bson.M{{"$merge": bson.M{"into": "dst", "whenNotMatched": "fail"}}}); err == nil {
+		t.Fatal("whenNotMatched=fail 未命中文档应报错")
+	}
+}
+
+// TestStageMergeInvalidMode 验证非法的 whenMatched/whenNotMatched 取值被拒绝。
+func TestStageMergeInvalidMode(t *testing.T) {
+	eng := newAggTestEngine(t)
+	src := eng.Collection("test.src")
+	src.InsertOne(bson.M{"_id": 1, "v": 1})
+
+	if _, err := src.Aggregate([]bson.M{{"$merge": bson.M{"into": "dst", "whenMatched": "bogus"}}}); err == nil {
+		t.Fatal("非法 whenMatched 应报错")
+	}
+	if _, err := src.Aggregate([]bson.M{{"$merge": bson.M{"into": "dst", "whenNotMatched": "bogus"}}}); err == nil {
+		t.Fatal("非法 whenNotMatched 应报错")
+	}
+}
+
+// TestStageMergeOnCustomField 验证按非 _id 的 on 字段并入。
+func TestStageMergeOnCustomField(t *testing.T) {
+	eng := newAggTestEngine(t)
+	src := eng.Collection("test.src")
+	src.InsertOne(bson.M{"_id": 1, "sku": "A", "qty": 10})
+	dst := eng.Collection("test.dst")
+	dst.InsertOne(bson.M{"_id": 100, "sku": "A", "qty": 1})
+
+	if _, err := src.Aggregate([]bson.M{{"$merge": bson.M{"into": "dst", "on": "sku", "whenMatched": "merge"}}}); err != nil {
+		t.Fatalf("$merge 失败: %v", err)
+	}
+	d, _ := dst.FindOne(bson.M{"sku": "A"})
+	if intFromAny(d["qty"]) != 10 {
+		t.Fatalf("按 sku 合并后 qty 应为 10，实际 %v", d["qty"])
+	}
+}
+
 // TestStageLookupPipeline 验证 $lookup 子管道形式与 let 变量绑定。
 func TestStageLookupPipeline(t *testing.T) {
 	eng := newAggTestEngine(t)

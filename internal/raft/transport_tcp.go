@@ -26,6 +26,13 @@ import (
 	"time"
 )
 
+// netListen / netDialTimeout 是网络操作的注入点（seam），生产环境指向标准库；
+// 测试可替换以确定性地触发监听失败、拨号失败等错误分支。
+var (
+	netListen      = net.Listen
+	netDialTimeout = net.DialTimeout
+)
+
 // wireRequest 是 TCP 传输的请求线格式。
 type wireRequest struct {
 	Method string          `json:"method"` // "RequestVote" 或 "AppendEntries"
@@ -70,7 +77,7 @@ func NewTCPTransport(addr string, peerAddrs map[string]string, handler rpcHandle
 
 // Start 启动 TCP 服务端监听，开始接受 RPC 请求。
 func (t *TCPTransport) Start() error {
-	ln, err := net.Listen("tcp", t.addr)
+	ln, err := netListen("tcp", t.addr)
 	if err != nil {
 		return fmt.Errorf("raft TCP 监听 %s 失败: %w", t.addr, err)
 	}
@@ -160,7 +167,7 @@ func (t *TCPTransport) SendRequestVote(target string, args *RequestVoteArgs) (*R
 	if !ok {
 		return nil, fmt.Errorf("raft: 未知节点 %s", target)
 	}
-	conn, err := net.DialTimeout("tcp", addr, rpcDialTimeout)
+	conn, err := netDialTimeout("tcp", addr, rpcDialTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +199,7 @@ func (t *TCPTransport) SendAppendEntries(target string, args *AppendEntriesArgs)
 	if !ok {
 		return nil, fmt.Errorf("raft: 未知节点 %s", target)
 	}
-	conn, err := net.DialTimeout("tcp", addr, rpcDialTimeout)
+	conn, err := netDialTimeout("tcp", addr, rpcDialTimeout)
 	if err != nil {
 		return nil, err
 	}

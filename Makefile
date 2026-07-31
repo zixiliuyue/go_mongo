@@ -19,6 +19,16 @@ COVER_FILE  := coverage.out
 COVER_HTML  := coverage.html
 # 默认配置文件
 CONFIG      := configs/config.yaml
+# 基准结果基线文件（用于回归对比）
+BENCH_BASE  := bench-baseline.txt
+# 基准结果当前文件
+BENCH_NEW   := bench-new.txt
+# 版本信息（通过 ldflags 注入到二进制，供 -version 输出）
+VERSION     := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+COMMIT      := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+BUILD_TIME  := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+# 注入 main 包的构建变量
+LDFLAGS     := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildTime=$(BUILD_TIME)
 
 # 根据操作系统决定可执行文件后缀。
 ifeq ($(OS),Windows_NT)
@@ -27,15 +37,15 @@ else
 	EXT :=
 endif
 
-.PHONY: all build test lint clean run fmt vet bench cover tidy help docker-build docker-run
+.PHONY: all build test lint clean run fmt vet bench bench-base bench-diff fuzz cover tidy help docker-build docker-run
 
 # 默认目标：格式化 + 构建 + 测试。
 all: fmt build test
 
-## build: 编译项目，生成可执行文件到 bin/ 目录。
+## build: 编译项目，生成可执行文件到 bin/ 目录（注入版本信息）。
 build:
 	@echo ">> 编译项目..."
-	go build -o $(BIN_DIR)/$(BINARY)$(EXT) $(MAIN)
+	go build -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY)$(EXT) $(MAIN)
 	@echo ">> 构建完成: $(BIN_DIR)/$(BINARY)$(EXT)"
 
 ## test: 运行全部单元测试并生成覆盖率报告。
@@ -77,6 +87,33 @@ bench:
 	@echo ">> 运行基准测试..."
 	go test -bench=. -benchmem -run=^$$ ./internal/engine/
 
+## bench-base: 运行基准并保存为基线（bench-baseline.txt），供后续回归对比。
+bench-base:
+	@echo ">> 运行基准并保存为基线: $(BENCH_BASE)"
+	go test -bench=. -benchmem -run=^$$ -count=5 ./internal/engine/ | tee $(BENCH_BASE)
+	@echo ">> 基线已保存。修改代码后运行 'make bench-diff' 对比。"
+
+## bench-diff: 运行当前基准并与基线对比（优先用 benchstat，未安装则给出提示）。
+bench-diff:
+	@test -f $(BENCH_BASE) || { echo "错误: 未找到基线 $(BENCH_BASE)，请先运行 'make bench-base'"; exit 1; }
+	@echo ">> 运行当前基准: $(BENCH_NEW)"
+	go test -bench=. -benchmem -run=^$$ -count=5 ./internal/engine/ | tee $(BENCH_NEW)
+	@if which benchstat >/dev/null 2>&1; then \
+		echo ">> benchstat 对比（baseline vs new）:"; \
+		benchstat $(BENCH_BASE) $(BENCH_NEW); \
+	else \
+		echo ">> 提示: 安装 benchstat 可获得统计显著性对比:"; \
+		echo "     go install golang.org/x/perf/cmd/benchstat@latest"; \
+		echo ">> 基线与当前结果已分别保存到 $(BENCH_BASE) 与 $(BENCH_NEW)"; \
+	fi
+
+## fuzz: 运行模糊测试（默认每个目标 30s，可用 FUZZTIME 覆盖）。
+fuzz:
+	@echo ">> 运行模糊测试（每个目标 $(or $(FUZZTIME),30s)）..."
+	go test -run=^$$ -fuzz=FuzzBSONRoundTrip -fuzztime=$(or $(FUZZTIME),30s) ./internal/engine/
+	go test -run=^$$ -fuzz=FuzzCompileFilter -fuzztime=$(or $(FUZZTIME),30s) ./internal/query/
+	go test -run=^$$ -fuzz=FuzzParseMessage -fuzztime=$(or $(FUZZTIME),30s) ./internal/wire/
+
 ## run: 编译并运行服务器（使用默认配置文件）。
 run: build
 	@echo ">> 启动服务器..."
@@ -90,7 +127,7 @@ tidy:
 clean:
 	@echo ">> 清理构建产物..."
 	go clean
-	rm -rf $(BIN_DIR) $(COVER_FILE) $(COVER_HTML) data
+	rm -rf $(BIN_DIR) $(COVER_FILE) $(COVER_HTML) data $(BENCH_BASE) $(BENCH_NEW)
 
 ## docker-build: 使用 Docker 构建镜像。
 docker-build:

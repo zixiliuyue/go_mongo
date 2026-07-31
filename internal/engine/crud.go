@@ -5,14 +5,17 @@
 package engine
 
 import (
+	"bytes"
 	"sort"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 
+	"github.com/gomongo/godb/internal/bsonutil"
 	"github.com/gomongo/godb/internal/errs"
 	"github.com/gomongo/godb/internal/metrics"
 	"github.com/gomongo/godb/internal/query"
+	"github.com/gomongo/godb/internal/storage"
 )
 
 // Find 返回所有满足过滤条件的文档。limit<=0 表示不限制数量。
@@ -21,7 +24,7 @@ func (c *Collection) Find(filter bson.M, limit int) ([]bson.M, error) {
 	defer func() { c.engine.metrics.Observe(time.Since(start)) }()
 	c.engine.metrics.IncOp(metrics.OpFind)
 
-	matcher, err := compileFilter(filter)
+	matcher, err := c.engine.compileFilterWithCache(filter)
 	if err != nil {
 		c.engine.metrics.IncError()
 		return nil, err
@@ -82,7 +85,7 @@ func (c *Collection) FindWithSort(filter bson.M, sortFields []SortField, limit i
 		}
 	}
 
-	matcher, err := compileFilter(filter)
+	matcher, err := c.engine.compileFilterWithCache(filter)
 	if err != nil {
 		c.engine.metrics.IncError()
 		return nil, err
@@ -177,7 +180,7 @@ func (c *Collection) FindWith(opts FindOptions) ([]bson.M, error) {
 		return nil, err
 	}
 
-	matcher, err := compileFilter(opts.Filter)
+	matcher, err := c.engine.compileFilterWithCache(opts.Filter)
 	if err != nil {
 		c.engine.metrics.IncError()
 		return nil, err
@@ -225,12 +228,94 @@ func applySkipLimit(docs []bson.M, skip, limit int) []bson.M {
 }
 
 // Count 返回满足条件的文档数量。
+//
+// 性能设计：此前 Count 通过 Find(filter,0) 物化全部匹配文档再取 len，会为每条匹配
+// 文档分配并保留在切片中直到函数返回，造成不必要的内存峰值与 GC 压力。现改为
+// count-only 扫描：命中匹配即计数，不保留文档，显著降低内存分配。
+//   - 空过滤（{}）：直接统计集合内文档数，无需编译匹配器；
+//   - _id 等值：走主键直取快路径（O(1)）；
+//   - 其它：全表扫描 + 谓词计数（仅解码、不物化结果切片）。
 func (c *Collection) Count(filter bson.M) (int, error) {
-	docs, err := c.Find(filter, 0)
+	start := time.Now()
+	defer func() { c.engine.metrics.Observe(time.Since(start)) }()
+	c.engine.metrics.IncOp(metrics.OpFind)
+
+	// _id 主键直取快路径：命中则计数 1，否则 0。
+	if key, ok := c.idFastPathKey(filter); ok {
+		if _, gerr := c.engine.store.Get(key); gerr == nil {
+			return 1, nil
+		}
+		return 0, nil
+	}
+
+	matcher, err := c.engine.compileFilterWithCache(filter)
+	if err != nil {
+		c.engine.metrics.IncError()
+		return 0, err
+	}
+
+	// 尝试走二级索引：命中索引时只需对候选主键计数（复核过滤）。
+	plan := c.engine.indexes.selectPlan(c.namespace, filter, nil)
+	if plan.kind != planNone {
+		count := 0
+		for _, key := range plan.keys {
+			raw, gerr := c.engine.store.Get(key)
+			if gerr != nil {
+				continue
+			}
+			var doc bson.M
+			if err := bson.Unmarshal(raw, &doc); err != nil {
+				return 0, errs.Wrap(err, errs.CodeInternalError, "文档反序列化失败")
+			}
+			if matcher.Match(doc) {
+				count++
+			}
+		}
+		return count, nil
+	}
+
+	// 回退全表扫描：仅计数，不物化文档切片。
+	return c.countMatching(matcher)
+}
+
+// countMatching 遍历集合内所有文档，统计满足匹配器的文档数（不物化结果）。
+//
+// 该路径为只读匹配：在启用文档解码缓存时，通过 docCache 复用已解码的共享文档，
+// 省去重复 bson.Unmarshal。matcher.Match 只读文档，故复用共享实例是安全的。
+func (c *Collection) countMatching(matcher *query.Matcher) (int, error) {
+	prefix := c.prefix()
+	count := 0
+	err := c.engine.store.Scan(func(kv storage.KeyValue) error {
+		if !bytes.HasPrefix(kv.Key, prefix) {
+			return nil
+		}
+		doc, derr := c.decodeForMatch(string(kv.Key), kv.Value)
+		if derr != nil {
+			return errs.Wrap(derr, errs.CodeInternalError, "文档反序列化失败")
+		}
+		if matcher.Match(doc) {
+			count++
+		}
+		return nil
+	})
 	if err != nil {
 		return 0, err
 	}
-	return len(docs), nil
+	return count, nil
+}
+
+// decodeForMatch 将存储原始字节解码为只读匹配用的文档。
+// 启用文档解码缓存时优先复用缓存的解码结果（命中校验原始字节一致）；否则直接解码。
+// 返回的文档仅供只读匹配使用，调用方不得修改。
+func (c *Collection) decodeForMatch(key string, raw []byte) (bson.M, error) {
+	if c.engine.docCache != nil {
+		return c.engine.docCache.GetOrDecode(key, raw)
+	}
+	var doc bson.M
+	if err := bson.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	return doc, nil
 }
 
 // UpdateMany 更新所有满足过滤条件的文档，返回被修改的文档数。
@@ -255,7 +340,7 @@ func (c *Collection) update(filter, update bson.M, onlyOne bool) (int, error) {
 		return 0, err
 	}
 
-	matcher, err := compileFilter(filter)
+	matcher, err := c.engine.compileFilterWithCache(filter)
 	if err != nil {
 		c.engine.metrics.IncError()
 		return 0, err
@@ -284,10 +369,18 @@ func (c *Collection) update(filter, update bson.M, onlyOne bool) (int, error) {
 			c.engine.metrics.IncError()
 			return modified, errs.Wrap(err, errs.CodeInternalError, "更新后文档序列化失败")
 		}
+		if err := c.engine.checkDocSize(len(raw)); err != nil {
+			c.engine.metrics.IncError()
+			return modified, err
+		}
 		// _id 不变，key 不变，直接覆盖写入。
 		if err := c.engine.store.Put(keys[i], raw); err != nil {
 			c.engine.metrics.IncError()
 			return modified, err
+		}
+		// 文档已更新：使解码缓存对应条目失效，及时释放陈旧解码结果。
+		if c.engine.docCache != nil {
+			c.engine.docCache.Invalidate(string(keys[i]))
 		}
 		// 维护二级索引：移除旧值、加入新值。
 		c.engine.indexes.onUpdate(c.namespace, oldDoc, doc, string(keys[i]))
@@ -518,35 +611,17 @@ func incField(doc bson.M, key string, delta any) error {
 	return nil
 }
 
-// toNumber 将常见数字类型转换为 float64。
+// toNumber 将常见数字类型转换为 float64。委托 bsonutil 统一实现，避免重复。
 func toNumber(v any) (float64, bool) {
-	switch n := v.(type) {
-	case int:
-		return float64(n), true
-	case int32:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	case float64:
-		return n, true
-	default:
-		return 0, false
-	}
+	return bsonutil.ToFloat(v)
 }
 
 // ---- 数组更新操作符辅助函数 ----
 
-// toSlice 将各种数组表示统一转换为 []any。
-// 支持 []any、bson.A 以及 nil（返回空切片）。
+// toSlice 将各种数组表示统一转换为 []any（支持 []any、bson.A）。
+// 委托 bsonutil 统一实现，避免重复。
 func toSlice(v any) ([]any, bool) {
-	switch a := v.(type) {
-	case []any:
-		return a, true
-	case bson.A:
-		return []any(a), true
-	default:
-		return nil, false
-	}
+	return bsonutil.ToSlice(v)
 }
 
 // valuesEqual 判断两个值是否相等，供数组操作符比较使用。
@@ -704,7 +779,7 @@ func (c *Collection) delete(filter bson.M, onlyOne bool) (int, error) {
 		return 0, err
 	}
 
-	matcher, err := compileFilter(filter)
+	matcher, err := c.engine.compileFilterWithCache(filter)
 	if err != nil {
 		c.engine.metrics.IncError()
 		return 0, err
@@ -724,6 +799,10 @@ func (c *Collection) delete(filter bson.M, onlyOne bool) (int, error) {
 		if err := c.engine.store.Delete(key); err != nil {
 			c.engine.metrics.IncError()
 			return deleted, err
+		}
+		// 文档已删除：使解码缓存对应条目失效。
+		if c.engine.docCache != nil {
+			c.engine.docCache.Invalidate(string(key))
 		}
 		// 维护二级索引：从索引中移除被删文档。
 		c.engine.indexes.onDelete(c.namespace, docs[i], string(key))

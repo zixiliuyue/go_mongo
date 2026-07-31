@@ -6,6 +6,7 @@
 package server
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -13,14 +14,16 @@ import (
 
 	"github.com/gomongo/godb/internal/engine"
 	"github.com/gomongo/godb/internal/errs"
+	"github.com/gomongo/godb/internal/trace"
 )
 
 // commandContext 承载单条命令处理所需的上下文。
 type commandContext struct {
-	engine  *engine.Engine
-	dbName  string       // 命令所属数据库名（取自命令文档的 $db 字段）
-	command bson.D       // 完整命令文档
-	conn    *connContext // 连接级认证状态，供鉴权与认证握手回写身份使用
+	engine   *engine.Engine
+	dbName   string          // 命令所属数据库名（取自命令文档的 $db 字段）
+	command  bson.D          // 完整命令文档
+	conn     *connContext    // 连接级认证状态，供鉴权与认证握手回写身份使用
+	traceCtx context.Context // 分布式追踪 context（启用追踪时非 nil），供下游开子 span
 }
 
 // firstKey 返回命令文档的首个键，MongoDB 约定首个键即命令名。
@@ -50,10 +53,36 @@ func (s *Server) dispatch(cc *connContext, cmd bson.D) bson.D {
 	dbName, _ := lookup(cmd, "$db").(string)
 	ctx := &commandContext{engine: s.engine, dbName: dbName, command: cmd, conn: cc}
 
+	// 分布式追踪：启用时为本次命令开启根 span，并把 trace context 传入命令上下文，
+	// 供下游（引擎等）继续开子 span，形成"dispatch→command→engine op"的 span 树。
+	if s.traceEnabled {
+		tctx, span := trace.StartSpan(context.Background(), "dispatch")
+		span.SetAttr("command", name)
+		ctx.traceCtx = tctx
+		defer func() {
+			span.End()
+			// 以 debug 级别导出 span 树，便于按层定位耗时。
+			if s.log != nil {
+				s.log.Debug("命令追踪\n" + trace.Format(span))
+			}
+		}()
+	}
+
 	// 计时并在返回时记录分析记录（分析器按级别/阈值决定是否落入 system.profile）。
 	start := time.Now()
 	resp := s.dispatchCommand(ctx, name)
-	s.prof.record(profileNS(ctx, name), name, cmd, time.Since(start))
+	elapsed := time.Since(start)
+	ns := profileNS(ctx, name)
+	s.prof.record(ns, name, cmd, elapsed)
+	// 慢查询日志：耗时超过阈值即写入结构化日志（独立于 profiling 级别），
+	// 便于运维在未开启 profiling 时也能发现慢命令。
+	if s.slowQueryMS > 0 && elapsed.Milliseconds() >= s.slowQueryMS && s.log != nil {
+		s.log.Warn("慢查询",
+			"command", name,
+			"ns", ns,
+			"millis", elapsed.Milliseconds(),
+		)
+	}
 	return resp
 }
 
@@ -160,6 +189,10 @@ func (s *Server) dispatchCommand(ctx *commandContext, name string) bson.D {
 		return s.handleReplSetStepUp(ctx)
 	case "replsetstepdown":
 		return s.handleReplSetStepDown(ctx)
+	case "backup":
+		return s.handleBackup(ctx)
+	case "restore":
+		return s.handleRestore(ctx)
 	default:
 		return errorResponse(errs.Newf(errs.CodeCommandNotFound, "不支持的命令: %s", name))
 	}

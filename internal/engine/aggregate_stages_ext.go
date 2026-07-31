@@ -134,12 +134,20 @@ func (ctx *aggContext) stageMerge(docs []bson.M, spec any) ([]bson.M, error) {
 			return nil, err
 		}
 		if existing != nil {
-			if err := mergeWhenMatched(target, ms, onVal, d); err != nil {
+			if err := mergeWhenMatched(target, ms, onVal, existing, d); err != nil {
 				return nil, err
 			}
-		} else if ms.whenNotMatched == "insert" {
-			if _, err := target.InsertOne(deepCopyDoc(d)); err != nil {
-				return nil, err
+		} else {
+			switch ms.whenNotMatched {
+			case "insert":
+				if _, err := target.InsertOne(deepCopyDoc(d)); err != nil {
+					return nil, err
+				}
+			case "discard":
+				// 丢弃，不写入。
+			case "fail":
+				return nil, errs.Newf(errs.CodeBadValue,
+					"$merge: 存在未匹配的文档（on=%q），whenNotMatched=fail", ms.on)
 			}
 		}
 	}
@@ -147,15 +155,37 @@ func (ctx *aggContext) stageMerge(docs []bson.M, spec any) ([]bson.M, error) {
 }
 
 // mergeWhenMatched 处理 $merge 命中已存在文档的分支。
-func mergeWhenMatched(target *Collection, ms mergeSpec, onVal any, d bson.M) error {
-	if ms.whenMatched == "keepExisting" {
+//
+// 支持的 whenMatched 模式（对齐 MongoDB）：
+//   - replace（默认）：用管道文档整体替换已存在文档（保留 _id）；
+//   - keepExisting：保留已存在文档，忽略管道文档；
+//   - merge：字段级合并——管道文档字段覆盖同名字段，其余字段保留；
+//   - fail：命中已存在文档即报错。
+func mergeWhenMatched(target *Collection, ms mergeSpec, onVal any, existing, d bson.M) error {
+	switch ms.whenMatched {
+	case "keepExisting":
 		return nil // 保留原文档，不覆盖
+	case "fail":
+		return errs.Newf(errs.CodeBadValue,
+			"$merge: 命中已存在文档（on=%q），whenMatched=fail", ms.on)
+	case "merge":
+		// 字段级合并：在已存在文档上用管道文档字段覆盖，未提及字段保留。
+		merged := deepCopyDoc(existing)
+		for k, v := range d {
+			if k == "_id" {
+				continue // 不改动 _id
+			}
+			merged[k] = v
+		}
+		delete(merged, "_id")
+		_, err := target.UpdateOne(bson.M{ms.on: onVal}, merged)
+		return err
+	default: // replace
+		replacement := deepCopyDoc(d)
+		delete(replacement, "_id") // 避免整体替换时改动 _id
+		_, err := target.UpdateOne(bson.M{ms.on: onVal}, replacement)
+		return err
 	}
-	// 默认 replace：整体替换匹配文档（按 on 字段定位）。
-	replacement := deepCopyDoc(d)
-	delete(replacement, "_id") // 避免整体替换时改动 _id
-	_, err := target.UpdateOne(bson.M{ms.on: onVal}, replacement)
-	return err
 }
 
 // parseMergeSpec 解析并校验 $merge 参数，填充默认值。
@@ -185,5 +215,20 @@ func parseMergeSpec(curDB string, spec any) (mergeSpec, error) {
 	if wn, ok := m["whenNotMatched"].(string); ok && wn != "" {
 		ms.whenNotMatched = wn
 	}
+	// 校验模式取值合法，尽早暴露拼写错误。
+	if !validWhenMatched[ms.whenMatched] {
+		return mergeSpec{}, errs.Newf(errs.CodeBadValue,
+			"$merge: 非法的 whenMatched 取值 %q（允许 replace/keepExisting/merge/fail）", ms.whenMatched)
+	}
+	if !validWhenNotMatched[ms.whenNotMatched] {
+		return mergeSpec{}, errs.Newf(errs.CodeBadValue,
+			"$merge: 非法的 whenNotMatched 取值 %q（允许 insert/discard/fail）", ms.whenNotMatched)
+	}
 	return ms, nil
 }
+
+// $merge 模式白名单（对齐 MongoDB 支持的取值）。
+var (
+	validWhenMatched    = map[string]bool{"replace": true, "keepExisting": true, "merge": true, "fail": true}
+	validWhenNotMatched = map[string]bool{"insert": true, "discard": true, "fail": true}
+)
