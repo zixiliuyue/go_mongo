@@ -568,31 +568,178 @@ println(count)
 
 ### getMore
 
-按 `find` / `aggregate` 返回的非零游标 ID 分批拉取后续结果。
+按 `find` / `aggregate` 返回的非零游标 ID 分批拉取后续结果。当结果集超过 `batchSize` 限制时，使用该命令继续拉取剩余结果。
 
-**OP_MSG 协议格式：**
+---
 
+#### 功能描述
+
+`getMore` 是 MongoDB 游标协议的核心组成部分，允许：
+- 控制单次往返的内存占用，避免一次性将超大结果集加载到内存
+- 实现流式处理，客户端可以边拉取边处理
+- 服务端在游标空闲超时后自动回收资源
+
+---
+
+#### 参数说明
+
+| 参数名称 | 类型 | 是否必填 | 默认值 | 详细说明 |
+|---------|------|---------|--------|---------|
+| `getMore` | int64 (NumberLong) | 是 | - | **游标 ID**。由 `find` 或 `aggregate` 返回，必须与原命令返回的 `cursor.id` 一致 |
+| `collection` | string | 是 | - | **集合名称**。该游标所属的集合名，必须与原查询的集合一致 |
+| `batchSize` | int32 | 否 | 101 | **单批次返回文档数**。控制本次 `getMore` 返回多少文档。服务端可能返回少于该值（结果不足时） |
+| `$db` | string | 是 | - | **数据库名称**。指明该操作作用在哪个数据库上 |
+
+**参数细节：**
+- 游标 ID 必须为非零 64-bit 整数；结果全部拉取完成后，最后一次返回的游标 ID 会变为 0
+- 较大的 `batchSize` 减少网络往返，但增加单次内存占用；较小值相反，推荐 100-1000
+
+---
+
+#### 使用示例
+
+**mongosh 自动使用**（通常无需手动调用）：
 ```javascript
-{
-  getMore: NumberLong("123"),
-  collection: "users",
-  batchSize: 100,
-  $db: "testdb"
+// mongosh 游标遍历自动触发 getMore
+var cursor = db.users.find({age: {$gte: 18}}).batchSize(10);
+cursor.forEach(function(doc) {
+    printjson(doc);  // 当前批次耗尽自动调用 getMore
+});
+```
+
+**手动调用示例**（调试用）：
+```javascript
+// 首次查询获取游标
+var res = db.runCommand({
+    find: "users",
+    filter: {age: {$gte: 18}},
+    batchSize: 2,
+    $db: "test"
+});
+var cursorId = res.cursor.id;
+
+// 拉取下一个批次
+var next = db.runCommand({
+    getMore: cursorId,
+    collection: "users",
+    batchSize: 10,
+    $db: "test"
+});
+printjson(next.cursor.nextBatch);
+```
+
+**Go 驱动示例**（自动处理）：
+```go
+cursor, err := coll.Find(context.TODO(), bson.M{"age": bson.M{"$gte": 18}})
+for cursor.Next(context.TODO()) {
+    // 驱动在当前批次耗尽时自动调用 getMore
+    var doc bson.M
+    cursor.Decode(&doc)
 }
 ```
 
-**响应格式：** 结果置于 `cursor.nextBatch`；游标耗尽时 `cursor.id` 归 0。
+**OP_MSG 协议格式：**
+```javascript
+{
+  "getMore": NumberLong("789456123"),
+  "collection": "users",
+  "batchSize": 50,
+  "$db": "testdb"
+}
+```
 
+---
+
+#### 返回结果格式
+
+**成功响应：**
 ```json
 {
   "cursor": {
-    "id": 0,
+    "id": NumberLong("0"),
     "ns": "testdb.users",
-    "nextBatch": [ { "_id": 1 }, { "_id": 2 } ]
+    "nextBatch": [
+      { "_id": 1, "name": "Alice", "age": 30 },
+      { "_id": 2, "name": "Bob", "age": 25 }
+    ]
   },
   "ok": 1.0
 }
 ```
+
+| 返回字段 | 类型 | 说明 |
+|---------|------|------|
+| `cursor.id` | int64 | 新的游标 ID<br>• **0** - 结果已全部返回，游标已销毁<br>• **非0** - 还有更多结果，继续用此 ID 调用 |
+| `cursor.ns` | string | 命名空间 `database.collection`，与请求一致 |
+| `cursor.nextBatch` | array | 当前批次拉取到的文档数组 |
+| `ok` | double | `1.0` 表示成功 |
+
+---
+
+#### 错误处理
+
+| 错误场景 | 错误码 | 错误码名称 | 客户端处理建议 |
+|---------|-------|-----------|--------------|
+| 游标不存在/已释放 | 43 | `CursorNotFound` | 重新执行原查询获取新游标 |
+| 集合不存在 | 26 | `NamespaceNotFound` | 检查 `collection` 和 `$db` 参数 |
+| 参数格式错误 | 2 | `BadValue` | 检查请求参数 |
+| 服务器内部错误 | 1 | `InternalError` | 记录错误，可重试一次 |
+
+**错误响应示例：**
+```json
+{
+  "ok": 0.0,
+  "errmsg": "[43] Cursor not found 123456",
+  "code": 43,
+  "codeName": "CursorNotFound"
+}
+```
+
+---
+
+#### 权限要求
+
+| 场景 | 所需权限 |
+|-----|---------|
+| 执行 getMore | 对目标数据库的 **read** 权限 |
+| `auth_enable: false`（默认） | 无权限检查 |
+
+权限检查失败返回错误码 **13** (`CodeUnauthorized`)。
+
+---
+
+#### 与其他命令的关联关系
+
+**生命周期：**
+```
+find/aggregate
+    ↓
+    返回 cursor.id ≠ 0 (结果超过 batchSize)
+    ↓
+客户端调用 getMore(cursor.id)
+    ↓
+    返回 nextBatch + 新 cursor.id
+    ↓
+重复直到 cursor.id = 0 → 完成，服务端自动销毁
+```
+
+**与 `killCursors` 的关系：**
+- 如果客户端不再需要剩余结果，应主动调用 `killCursors` 释放资源
+- 不主动调用也会在空闲超时（默认 10 分钟）后自动回收
+- 对已销毁的游标调用 `getMore` 返回 43 `CursorNotFound`
+
+**与 `find`/`aggregate`/`listCollections`/`listIndexes` 的关系：**
+- 所有返回批量结果的命令都可能创建游标
+- 都使用相同的 `getMore` 协议拉取后续结果
+
+---
+
+#### 实现细节
+
+- **游标超时回收**：每 1 分钟扫描一次，释放超过 10 分钟未使用的游标
+- **快照语义**：godb 在查询执行时生成全量结果列表，游标只是分批发送（设计取舍，简化实现）
+- **内存占用**：与剩余结果文档数成正比，超大结果集建议较小的 `batchSize`
+- **并发安全**：同一游标不支持并发调用，客户端应单线程顺序消费
 
 游标不存在或已耗尽时返回错误码 `43`（`CursorNotFound`）。使用官方驱动时，游标遍历（`cursor.Next`）会自动触发 `getMore`，无需手动构造。
 
